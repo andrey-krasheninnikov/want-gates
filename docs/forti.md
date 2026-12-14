@@ -133,6 +133,22 @@ runs again for the new session. Logout removes the connection's resources.
 `connection forget-auth` deletes saved credentials without revoking an already
 established session. Unknown cleanup resources remain available for inspection.
 
+## Automatic recovery
+
+An applied group healthcheck can reconnect a Forti tunnel that lost its PPP
+session if the connection has saved credentials. Attempts wait at least 10,
+30 and 90 seconds and run on the healthcheck schedule. A target probe failure
+with an established tunnel affects group selection. Tunnel recovery starts
+after a confirmed disconnect.
+
+The native runtime retains the retry budget for the prepared generation across
+service restarts. Certificate failures, credential rejection, expired or
+interactive authentication, logout and exhausted attempts require operator
+action. Inspect the reason and next retry in `connection show` or
+`routing status`. Explicit login or restart starts a new recovery budget.
+A recovered session needs fresh resource and DNS verification and the group's
+configured success threshold before it can serve protected traffic.
+
 ## Local acceptance
 
 On a disposable Linux systemd host with openfortivpn 1.24.1 installed at

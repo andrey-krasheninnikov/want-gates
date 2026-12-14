@@ -8,6 +8,48 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+pub(crate) const READ_UNAVAILABLE: &str = "panel_read_unavailable";
+pub(crate) const LEGACY_READ_ERROR: &str =
+    "panel request failed; check access, version, TLS and connectivity; no automatic retry";
+
+#[derive(Debug)]
+pub(crate) struct ReadUnavailable;
+impl std::fmt::Display for ReadUnavailable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(READ_UNAVAILABLE)
+    }
+}
+impl std::error::Error for ReadUnavailable {}
+
+pub(crate) fn read_unavailable(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<ReadUnavailable>())
+}
+fn temporary_transport(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::StatusCode(502..=504) => true,
+        ureq::Error::Io(error) => temporary_io(error.kind()),
+        _ => false,
+    }
+}
+fn temporary_io(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    )
+}
+
 pub const MAX_PANEL: usize = 16 * 1024 * 1024;
 pub(crate) const SUPPORTED_STACKS: [(&str, &str); 2] =
     [("3.8.5", "26.9.9"), ("3.11.0", "26.10.21")];
@@ -124,9 +166,28 @@ impl Client {
                 .build()
                 .call()
         };
-        let mut response = response.map_err(|error| io::Error::new(
-            if matches!(error,ureq::Error::Timeout(_)) || Instant::now()>=self.deadline {io::ErrorKind::TimedOut}else{io::ErrorKind::Other},
-            "panel request failed; check access, version, TLS and connectivity; no automatic retry"))?;
+        let read_only = matches!(
+            path,
+            "server/status" | "xray/" | "inbounds/list" | "xray/routeTest"
+        );
+        let mut response = response.map_err(|error| {
+            let timed_out = matches!(error, ureq::Error::Timeout(_));
+            if read_only
+                && temporary_transport(&error)
+                && !(timed_out && timeout < Duration::from_secs(5))
+            {
+                io::Error::other(ReadUnavailable)
+            } else {
+                io::Error::new(
+                    if timed_out {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::Other
+                    },
+                    "panel request failed; check access, version, TLS and connectivity",
+                )
+            }
+        })?;
         if response.status().as_u16() != 200 {
             return Err(io::Error::other("unexpected panel HTTP status"));
         }
@@ -137,20 +198,24 @@ impl Client {
             .take(MAX_PANEL as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| {
-                io::Error::new(
-                    if Instant::now() >= self.deadline
-                        || error.kind() == io::ErrorKind::TimedOut
-                        || error
-                            .get_ref()
-                            .and_then(|e| e.downcast_ref::<ureq::Error>())
-                            .is_some_and(|e| matches!(e, ureq::Error::Timeout(_)))
-                    {
+                let transport = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<ureq::Error>());
+                let timed_out = error.kind() == io::ErrorKind::TimedOut
+                    || transport.is_some_and(|e| matches!(e, ureq::Error::Timeout(_)));
+                if read_only
+                    && (temporary_io(error.kind()) || transport.is_some_and(temporary_transport))
+                    && !(timed_out && timeout < Duration::from_secs(5))
+                {
+                    io::Error::other(ReadUnavailable)
+                } else {
+                    let kind = if timed_out {
                         io::ErrorKind::TimedOut
                     } else {
-                        io::ErrorKind::Other
-                    },
-                    "cannot read panel response",
-                )
+                        error.kind()
+                    };
+                    io::Error::new(kind, "cannot read panel response")
+                }
             })?;
         self.check()?;
         if bytes.len() > MAX_PANEL {

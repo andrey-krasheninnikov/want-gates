@@ -751,7 +751,15 @@ impl Session {
                 } else if line.contains("Gateway certificate validation failed")
                     || line.contains("certificate verify failed")
                 {
-                    return Err(invalid("server_certificate_verification_failed"));
+                    return Err(super::forti_recovery::Failure::Certificate.into());
+                } else if [
+                    "ERROR:  connect: Connection refused",
+                    "ERROR:  connect: Connection timed out",
+                    "ERROR:  connect: Network is unreachable",
+                ]
+                .contains(&line.trim_end())
+                {
+                    return Err(super::forti_recovery::Failure::Transport.into());
                 } else if line.trim_end() == "INFO:   Connected to gateway." {
                     self.gateway_connected = true;
                     auth.reason = "forti_gateway_connected".into();
@@ -778,7 +786,7 @@ impl Session {
                             .map(|ip| format!("udp://{ip}:53"));
                     }
                 } else if line.trim_end() == "INFO:   Setting wgates-tun interface down." {
-                    return Err(invalid("native_tunnel_down"));
+                    return Err(super::forti_recovery::Failure::TunnelDown.into());
                 } else if line.contains("Tunnel is up and running") {
                     super::ns(
                         record,

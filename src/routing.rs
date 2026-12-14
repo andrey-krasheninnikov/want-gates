@@ -150,15 +150,11 @@ fn connection_verification(
 fn connection_reports(
     root: &Path,
     config: &Config,
-    native: &crate::native::Client,
+    working: Option<&Working>,
+    observations: &BTreeMap<String, crate::native::Observation>,
 ) -> io::Result<Value> {
     let records: ConnectionObservations =
         optional(&root.join("connections.json"))?.unwrap_or_default();
-    let working: Option<Working> = optional(&root.join("working.json"))?;
-    let observations = working
-        .as_ref()
-        .and_then(|w| crate::native::observe(native, &w.native).ok())
-        .unwrap_or_default();
     Ok(Value::Object(
         config
             .connections
@@ -171,11 +167,10 @@ fn connection_reports(
                         c,
                         records.get(&c.id),
                         working
-                            .as_ref()
                             .and_then(|w| {
                                 crate::native::verification_context(
                                     &w.native,
-                                    &observations,
+                                    observations,
                                     config,
                                     &c.id,
                                 )
@@ -665,12 +660,19 @@ fn render(
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+struct PanelBackoff {
+    due: std::time::Instant,
+    step: usize,
+}
+
 pub struct Service {
     root: PathBuf,
     busy: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     health_due: BTreeMap<String, std::time::Instant>,
+    panel_backoff: Arc<std::sync::Mutex<Option<PanelBackoff>>>,
     active_plan: Option<String>,
     reload_health: bool,
     native: crate::native::Client,
@@ -715,6 +717,7 @@ impl Service {
             stopping,
             worker: None,
             health_due,
+            panel_backoff: Arc::default(),
             active_plan,
             reload_health: true,
             native: crate::native::Client::new(native_socket),
@@ -722,6 +725,15 @@ impl Service {
             xray: xray.to_owned(),
         })
     }
+    fn panel_retry_in_seconds(&self) -> Option<u64> {
+        self.panel_backoff.lock().unwrap().map(|retry| {
+            retry
+                .due
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+        })
+    }
+
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }
@@ -879,8 +891,12 @@ impl Service {
                         .collect()
                 })
                 .unwrap_or_default();
+            let observations = working
+                .as_ref()
+                .and_then(|w| crate::native::observe(&self.native, &w.native).ok())
+                .unwrap_or_default();
             return Ok(Some(
-                json!({"data":{"native_retained":retired,"desired_revision":store.config().revision,"busy":self.busy(),"recovery_required":optional::<Journal>(&self.root.join("journal.json"))?.as_ref().is_some_and(pending) && !self.busy(),"last_observation":saved,"health_schedule":self.health_due.iter().map(|(group,due)|json!({"group_id":group,"due_in_seconds":due.saturating_duration_since(std::time::Instant::now()).as_secs(),"overdue_seconds":std::time::Instant::now().saturating_duration_since(*due).as_secs()})).collect::<Vec<_>>(),"health":working.as_ref().map(Working::health_report),"connection_verifications":connection_reports(&self.root,store.config(), &self.native).unwrap_or_else(|_|json!({"state":"unknown","reason":"observation_state_unreadable"}))}}),
+                json!({"data":{"native_retained":retired,"desired_revision":store.config().revision,"busy":self.busy(),"recovery_required":optional::<Journal>(&self.root.join("journal.json"))?.as_ref().is_some_and(pending) && !self.busy(),"last_observation":saved,"health_schedule":self.health_due.iter().map(|(group,due)|json!({"group_id":group,"due_in_seconds":due.saturating_duration_since(std::time::Instant::now()).as_secs(),"overdue_seconds":std::time::Instant::now().saturating_duration_since(*due).as_secs()})).collect::<Vec<_>>(),"health":working.as_ref().map(|w|w.health_report(&observations, self.panel_retry_in_seconds())),"connection_verifications":connection_reports(&self.root,store.config(),working.as_ref(),&observations).unwrap_or_else(|_|json!({"state":"unknown","reason":"observation_state_unreadable"}))}}),
             ));
         }
         if self.busy() {
@@ -1093,7 +1109,12 @@ fn execute(
                 &connection.id,
             )?,
         )?;
-        let reports = connection_reports(root, &input.config, native)?;
+        let working: Option<Working> = optional(&root.join("working.json"))?;
+        let observations = working
+            .as_ref()
+            .and_then(|w| crate::native::observe(native, &w.native).ok())
+            .unwrap_or_default();
+        let reports = connection_reports(root, &input.config, working.as_ref(), &observations)?;
         return Ok(
             json!({"connection_id":connection.id,"verification":reports[&connection.id],"policy_effect":"observations_only"}),
         );
@@ -2196,7 +2217,7 @@ impl Service {
                         if let Some(observation) = observations.get(&id) {
                             object
                                 .insert("authentication".into(), json!(observation.authentication));
-                            object.insert("native_runtime".into(), json!(observation));
+                            object.insert("native_runtime".into(), observation.report());
                             let current = inspected
                                 .as_ref()
                                 .ok()
@@ -2324,12 +2345,23 @@ impl Working {
             &self.selected,
         )
     }
-    fn health_report(&self) -> Value {
+    fn health_report(
+        &self,
+        native: &BTreeMap<String, crate::native::Observation>,
+        retry_in_seconds: Option<u64>,
+    ) -> Value {
         json!({"plan_id":self.plan_id,"running_revision":self.config.revision,"error":self.health_error.as_deref().map(diagnostics::health_problem),
+            "panel_retry_in_seconds":retry_in_seconds,
             "groups":self.config.groups.iter().filter(|g|g.healthcheck.is_some()).map(|g|{
                 let selected=self.selected.get(&g.id).and_then(|v|v.as_ref());
                 json!({"group_id":g.id,"selected_connection":selected,"reason":if selected==g.primary.as_ref(){"primary"}else if selected.is_some(){"fallback"}else{"no_eligible_connection"},"required_capabilities":g.healthcheck.as_ref().unwrap().required_capabilities,
-                "connections":self.config.connections.iter().filter(|c|c.group_id==g.id).map(|c|(c.id.clone(),self.health.get(&c.id).map(|r|r.describe()).unwrap_or(json!({"state":"unknown"})))).collect::<BTreeMap<_,_>>()})
+                "connections":self.config.connections.iter().filter(|c|c.group_id==g.id).map(|c|(c.id.clone(),{
+                    let mut status = self.health.get(&c.id).map(|r|r.describe()).unwrap_or(json!({"state":"unknown"}));
+                    if let Some(recovery) = native.get(&c.id).and_then(|o|o.forti_recovery.as_ref()) {
+                        status["forti_recovery"] = json!(recovery);
+                    }
+                    status
+                })).collect::<BTreeMap<_,_>>()})
             }).collect::<Vec<_>>()})
     }
 }
@@ -2338,7 +2370,10 @@ impl Service {
         if self.busy() || self.stopping.load(Ordering::Relaxed) {
             return;
         }
+        let retry = *self.panel_backoff.lock().unwrap();
+        let now = std::time::Instant::now();
         if !self.reload_health
+            && retry.is_none_or(|retry| retry.due > now)
             && self
                 .health_due
                 .values()
@@ -2351,16 +2386,28 @@ impl Service {
             let journal = optional::<Journal>(&self.root.join("journal.json"))?;
             if journal.as_ref().is_some_and(pending) {
                 self.health_due.clear();
+                *self.panel_backoff.lock().unwrap() = None;
                 return Ok(None);
             }
             let Some(working) = optional::<Working>(&self.root.join("working.json"))? else {
                 return Ok(None);
             };
-            if working.health_error.is_some() || working.profiles.is_empty() {
+            let retrying = matches!(
+                working.health_error.as_deref(),
+                Some(crate::panel::READ_UNAVAILABLE | crate::panel::LEGACY_READ_ERROR)
+            );
+            if working.profiles.is_empty() || (working.health_error.is_some() && !retrying) {
+                self.health_due.clear();
+                *self.panel_backoff.lock().unwrap() = None;
+                return Ok(None);
+            }
+            if retrying && retry.is_some_and(|retry| retry.due > now) {
                 self.health_due.clear();
                 return Ok(None);
             }
-            let now = std::time::Instant::now();
+            if !retrying {
+                *self.panel_backoff.lock().unwrap() = None;
+            }
             if self.active_plan.as_ref() != Some(&working.plan_id) {
                 self.active_plan = Some(working.plan_id.clone());
                 self.health_due.clear();
@@ -2385,7 +2432,7 @@ impl Service {
                             .and_then(Option::as_ref)
                             .and_then(|id| working.health.get(id))
                             .is_some_and(|record| !record.fresh);
-                    if *next <= now || selection_needs_check {
+                    if retrying || *next <= now || selection_needs_check {
                         due.push(group.id.clone());
                         *next = now + std::time::Duration::from_secs(check.interval_seconds);
                     }
@@ -2406,15 +2453,28 @@ impl Service {
         let stopping = self.stopping.clone();
         let native = self.native.clone();
         let events = self.events.clone();
+        let panel_backoff = self.panel_backoff.clone();
         busy.store(true, Ordering::Relaxed);
         match thread::Builder::new()
             .name("healthcheck".into())
             .spawn(move || {
                 let result = health_cycle(&root, working, due, stopping.clone(), &native);
                 if let Err(error) = result {
+                    let mut backoff = panel_backoff.lock().unwrap();
+                    *backoff = if crate::panel::read_unavailable(&error) {
+                        let step = backoff.map_or(0, |previous| (previous.step + 1).min(3));
+                        Some(PanelBackoff {
+                            due: std::time::Instant::now()
+                                + std::time::Duration::from_secs([5, 15, 30, 60][step]),
+                            step,
+                        })
+                    } else {
+                        None
+                    };
+                    drop(backoff);
                     let reason = diagnostics::health_problem(&error.to_string());
                     events.record("healthcheck", reason);
-                    eprintln!("wgates: healthcheck stopped ({reason})");
+                    eprintln!("wgates: healthcheck suspended ({reason})");
                     if !stopping.load(Ordering::Relaxed)
                         && let Ok(Some(mut working)) =
                             optional::<Working>(&root.join("working.json"))
@@ -2423,6 +2483,7 @@ impl Service {
                         let _ = private_write(&root.join("working.json"), &working);
                     }
                 } else {
+                    *panel_backoff.lock().unwrap() = None;
                     events.record("healthcheck", "completed");
                 }
                 busy.store(false, Ordering::Relaxed);
@@ -2450,19 +2511,71 @@ fn health_cycle(
     if client.read()? != working.snapshot {
         return Err(invalid("observed panel drift; automatic writes stopped"));
     }
-    let observations = crate::native::health_observations(native, &working.native)?;
-    let verification_changed =
-        |id: &str, state: &crate::native::Observation| {
-            working.native_observations.get(id).is_none_or(|old| {
-                old.session != state.session
-                    || old.dns != state.dns
-                    || (crate::native::probe_ready(&old.authentication)
-                        && !crate::native::probe_ready(&state.authentication)
-                        && working.config.connections.iter().any(|connection| {
-                            connection.id == id && connection.protocol == "netbird"
-                        }))
-            })
+    if working.health_error.is_some() {
+        if let Err(error) = verify_routes(
+            &client,
+            &working.effective_config(),
+            &working.matrix,
+            &ingress(&working.snapshot)?,
+        ) {
+            return if crate::panel::read_unavailable(&error) {
+                Err(error)
+            } else {
+                Err(invalid(
+                    "running panel verification failed during healthcheck recovery",
+                ))
+            };
+        }
+        working.health_error = None;
+    }
+    let mut observations = crate::native::health_observations(native, &working.native)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for connection in working
+        .config
+        .connections
+        .iter()
+        .filter(|c| c.protocol == "forti" && due.contains(&c.group_id))
+    {
+        let Some((generation, state)) = working
+            .native
+            .get(&connection.id)
+            .zip(observations.get_mut(&connection.id))
+        else {
+            continue;
         };
+        if state.remembered
+            && matches!(
+                state.reason.as_str(),
+                "native_tunnel_down" | "forti_transport_unavailable"
+            )
+            && state.forti_recovery.as_ref().map_or(
+                state.reason == "native_tunnel_down",
+                |recovery| {
+                    recovery.next_retry_at.is_some_and(|due| due <= now)
+                        && recovery.state == crate::native::FortiRecoveryState::Waiting
+                },
+            ) && let Ok(response) = native.call(json!({
+            "command":"recover-forti", "generation":generation.generation, "session":state.session,
+        })) && let Ok(observation) = serde_json::from_value(response)
+        {
+            *state = observation;
+        }
+    }
+    let verification_changed = |id: &str, state: &crate::native::Observation| {
+        working.native_observations.get(id).is_none_or(|old| {
+            old.session != state.session
+                || old.dns != state.dns
+                || (crate::native::probe_ready(&old.authentication)
+                    && !crate::native::probe_ready(&state.authentication)
+                    && working.config.connections.iter().any(|connection| {
+                        connection.id == id
+                            && matches!(connection.protocol.as_str(), "forti" | "netbird")
+                    }))
+        })
+    };
     let native_changed = observations
         .iter()
         .any(|(id, state)| verification_changed(id, state));
@@ -2530,6 +2643,26 @@ fn health_cycle(
         return Err(invalid(
             "observed panel drift during healthcheck; automatic writes stopped",
         ));
+    }
+    for (id, state) in &working.native_observations {
+        if let Some(recovery) = &state.forti_recovery
+            && recovery.state == crate::native::FortiRecoveryState::Verifying
+            && let Some(connection) = working.config.connections.iter().find(|c| &c.id == id)
+            && due.contains(&connection.group_id)
+            && let Some(check) = working
+                .config
+                .groups
+                .iter()
+                .find(|g| g.id == connection.group_id)
+                .and_then(|g| g.healthcheck.as_ref())
+            && working.health.get(id).is_some_and(|health| {
+                health.fresh && health.available && health.successes >= check.recovery_threshold
+            })
+        {
+            let _ = native.call(json!({
+                "command":"confirm-forti-recovery", "generation":working.native[id].generation, "session":state.session,
+            }));
+        }
     }
     let selected = select(&working.config, &working.health);
     select_matrix(&working.config, &selected, &working.health, &mut matrix);
@@ -2662,6 +2795,11 @@ fn health_cycle(
         private_write(&root.join("journal.json"), &journal)
     })();
     if let Err(error) = result {
+        if journal.submitted.is_empty() && crate::panel::read_unavailable(&error) {
+            journal.phase = "rejected".into();
+            private_write(&root.join("journal.json"), &journal)?;
+            return Err(error);
+        }
         if client.cancelled() {
             recovery_required(root, &mut journal)?;
         } else {

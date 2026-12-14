@@ -133,6 +133,23 @@ pub struct Prepared {
     pub password: String,
     pub probe_password: String,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FortiRecoveryState {
+    Waiting,
+    Connecting,
+    Verifying,
+    OperatorAction,
+    Exhausted,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FortiRecovery {
+    pub state: FortiRecoveryState,
+    pub attempts: usize,
+    pub next_retry_at: Option<u64>,
+    pub reason: String,
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
@@ -147,8 +164,18 @@ pub struct Observation {
     // The live revision stays out of state read by older binaries.
     #[serde(default, skip_serializing)]
     pub netbird_routes_revision: Option<u64>,
+    #[serde(default, skip_serializing)]
+    pub forti_recovery: Option<FortiRecovery>,
 }
 impl Observation {
+    pub fn report(&self) -> Value {
+        let mut report = json!(self);
+        if let Some(recovery) = &self.forti_recovery {
+            report["forti_recovery"] = json!(recovery);
+        }
+        report
+    }
+
     pub fn netbird_runtime_changed(&self, current: &Self) -> bool {
         self.netbird_routes_revision.is_some()
             && (self.session != current.session

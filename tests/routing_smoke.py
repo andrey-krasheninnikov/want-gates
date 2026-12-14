@@ -218,6 +218,11 @@ def dns_client(mode,name,kind):
 def fault_proxy(flag):
     class Proxy(BaseHTTPRequestHandler):
         def handle_request(self):
+            path = Path(flag)
+            if path.exists() and path.read_text().strip() == 'unavailable':
+                assert not self.path.endswith('/xray/update'), 'panel write attempted during read-only outage'
+                self.send_error(503)
+                return
             size=int(self.headers.get('Content-Length','0'))
             body=self.rfile.read(size) if size else None
             headers={'Authorization':self.headers.get('Authorization',''),'Content-Type':self.headers.get('Content-Type','application/x-www-form-urlencoded')}
@@ -419,9 +424,10 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
         uid=pwd.getpwnam(prefix).pw_uid
         text=(repo/'packaging/systemd/wgates.service').read_text().replace('wgates',prefix)
         text=text.replace('[Service]','[Service]\nNetworkNamespacePath=/run/netns/'+names['gateway'])
-        text=text.replace(' serve --socket ', f' serve --xray {xray} --socket ')
+        serve_args = f'--xray {xray}'
         if native_acceptance is not None:
-            text=text.replace(' serve --socket ', f' serve --native-socket /run/{prefix}-native/control.sock --socket ')
+            serve_args += f' --native-socket /run/{prefix}-native/control.sock'
+        text=text.replace(' serve --socket ', f' serve {serve_args} --socket ')
         with unit.open('x') as file:
             unit_created=True
             file.write(text)
@@ -463,7 +469,7 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
             acceptance(dict(
                 ns=ns, spawn=spawn, control=control, api=api, work=work, installed=installed,
                 xray=xray, prefix=prefix, events=events, names=names, ids=ids, outbound=outbound,
-                panel_login=panel_login, panel_token=token, unit=unit,
+                panel_login=panel_login, panel_token=token, unit=unit, fault_flag=flag,
             ))
             return
         groups,connections,rules={},{},{}
@@ -827,6 +833,29 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
         assert not group['connections'][reserves[0]]['eligible'],group
         assert control('connection','show',reserves[2])['data']['authentication']=='traffic_verified'
         tcp('10.220.0.10','10.211.0.1');lookup('v4.corp.test',expected='10.220.0.10')
+        before = api('xray/', {})
+        last_probe = group['connections'][connections['a']]['observed_at']
+        flag.write_text('unavailable')
+        deadline = time.monotonic() + 15
+        while True:
+            status = control('routing','status')['data']
+            if status['health']['error'] == 'panel_read_unavailable':
+                assert status['health']['panel_retry_in_seconds'] is not None, status
+                assert not status['recovery_required'], status
+                break
+            assert time.monotonic() < deadline, status
+            time.sleep(.1)
+        tcp('10.220.0.10','10.211.0.1')
+        flag.write_text('')
+        deadline = time.monotonic() + 20
+        while True:
+            report = control('routing','status')['data']['health']
+            group = next(g for g in report['groups'] if g['group_id'] == groups['a'])
+            if not report['error'] and group['connections'][connections['a']]['observed_at'] > last_probe:
+                break
+            assert time.monotonic() < deadline, report
+            time.sleep(.1)
+        assert api('xray/', {}) == before
         # Unchanged apply retains admitted traffic before the failure threshold.
         probe_failures=work/'probe-failures.json'
         control('group','update',groups['a'],'--healthcheck-file','-',payload=dict(policy,interval_seconds=30))
