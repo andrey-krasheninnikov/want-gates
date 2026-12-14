@@ -101,9 +101,14 @@ fn connection_binding(config: &Config, connection: &store::Connection) -> io::Re
         .iter()
         .find(|g| g.id == connection.group_id)
         .ok_or_else(|| invalid("connection group missing"))?;
-    digest(
-        &json!({"profile":connection.profile_ref,"group":connection.group_id,"dns":connection.dns,"allowed":connection.allowed_capabilities,"probes":group.probes}),
-    )
+    digest(&if config.scope.is_some() {
+        json!({"profile":connection.profile_ref,"group":connection.group_id,"dns":connection.dns,
+                "allowed":connection.allowed_capabilities,"probes":group.probes,"names":crate::scope::names(config, connection),
+                "healthcheck":group.healthcheck})
+    } else {
+        json!({"profile":connection.profile_ref,"group":connection.group_id,"dns":connection.dns,
+                "allowed":connection.allowed_capabilities,"probes":group.probes})
+    })
 }
 fn record_connection(
     root: &Path,
@@ -229,7 +234,7 @@ fn managed(template: &Value) -> Value {
         "outbounds":template["outbounds"].as_array().map(|a|a.iter().filter(|v|owned(v)).collect::<Vec<_>>()).unwrap_or_default(),
         "rules":template["routing"]["rules"].as_array().map(|a|a.iter().filter(|v|owned(v)).collect::<Vec<_>>()).unwrap_or_default()})
 }
-fn ingress(base: &Snapshot) -> io::Result<Vec<String>> {
+fn ingress(base: &Snapshot, config: &Config) -> io::Result<Vec<String>> {
     let mut tags = BTreeSet::new();
     for inbound in base
         .inbounds
@@ -243,7 +248,13 @@ fn ingress(base: &Snapshot) -> io::Result<Vec<String>> {
                 .filter(|v| !owned(v)),
         )
     {
-        if inbound["protocol"] != "vless" {
+        if inbound["protocol"] != "vless"
+            || config.scope.as_ref().is_some_and(|scope| {
+                !inbound["tag"]
+                    .as_str()
+                    .is_some_and(|tag| scope.ingress_tags.iter().any(|selected| selected == tag))
+            })
+        {
             continue;
         }
         let tag = inbound["tag"]
@@ -275,6 +286,15 @@ fn ingress(base: &Snapshot) -> io::Result<Vec<String>> {
     }
     if tags.is_empty() {
         return Err(invalid("no enabled local VLESS ingress"));
+    }
+    if config
+        .scope
+        .as_ref()
+        .is_some_and(|scope| scope.ingress_tags.len() != tags.len())
+    {
+        return Err(invalid(
+            "routing scope references an unavailable VLESS ingress",
+        ));
     }
     Ok(tags.into_iter().collect())
 }
@@ -332,7 +352,7 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
             "managed settings drift or reserved tag collision; reconcile before preview",
         ));
     }
-    let tags = ingress(base)?;
+    let tags = ingress(base, &input.config)?;
     for v in &base.inbounds {
         if v["tag"].as_str().is_some_and(|s| s.starts_with(PREFIX)) {
             return Err(invalid("reserved tag collision in panel inbounds"));
@@ -383,6 +403,7 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
             ));
         }
     }
+    crate::scope::validate_routing(&input.config)?;
     crate::domain::validate(input, base)?;
     for group in &input.config.groups {
         group.probes.validate()?;
@@ -416,9 +437,10 @@ fn initial_matrix(config: &Config) -> Matrix {
                     )
                 })
                 .collect();
-            if crate::domain::rules(config)
-                .iter()
-                .any(|(_, r)| r.group_id == g.id)
+            if config.scope.is_none()
+                && crate::domain::rules(config)
+                    .iter()
+                    .any(|(_, r)| r.group_id == g.id)
             {
                 let state = if g.primary.is_none() {
                     "primary_missing"
@@ -458,7 +480,10 @@ fn initial_matrix(config: &Config) -> Matrix {
 }
 fn probe_configured(group: &store::Group, capability: &str) -> bool {
     match capability {
-        "tcp_ipv4" => group.probes.tcp_ipv4.is_some(),
+        "tcp_ipv4" => {
+            group.probes.tcp_ipv4.is_some()
+                || (!group.hosts.is_empty() && group.healthcheck.is_some())
+        }
         "udp_ipv4" => group.probes.udp_ipv4.is_some(),
         "tcp_ipv6" => group.probes.tcp_ipv6.is_some(),
         "udp_ipv6" => group.probes.udp_ipv6.is_some(),
@@ -520,6 +545,94 @@ pub(crate) fn outbound(input: &Input, id: &str, diagnostic: bool) -> Value {
     } else {
         input.profiles[id].clone()
     }
+}
+
+fn blocking_prefix(template: &Value, rules: &[Value]) -> usize {
+    let blackholes = template["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|outbound| outbound["protocol"] == "blackhole")
+        .filter_map(|outbound| outbound["tag"].as_str())
+        .collect::<BTreeSet<_>>();
+    1 + rules
+        .iter()
+        .skip(1)
+        .take_while(|rule| {
+            rule["enabled"] == false
+                || rule["ruleTag"] == "xui-dns-allow"
+                || rule["outboundTag"]
+                    .as_str()
+                    .is_some_and(|tag| blackholes.contains(tag))
+        })
+        .count()
+}
+
+fn scoped_domains(input: &Input, tags: &[String], matrix: &Matrix) -> Vec<Value> {
+    let mut routes = Vec::new();
+    for (domain, rule) in crate::domain::rules(&input.config) {
+        let group = input
+            .config
+            .groups
+            .iter()
+            .find(|group| group.id == rule.group_id)
+            .unwrap();
+        for protocol in ["tcp", "udp"] {
+            if let Some(primary) = &group.primary
+                && allowed(matrix, &group.id, &format!("{protocol}_ipv4"))
+            {
+                routes.push(
+                    json!({"type":"field","ruleTag":format!("wgates-{}-{protocol}",rule.id),
+                    "inboundTag":tags,"domain":[domain.pattern()],"network":protocol,
+                    "outboundTag":format!("wgates-out-{primary}")}),
+                );
+            }
+        }
+        routes.push(
+            json!({"type":"field","ruleTag":format!("wgates-{}-block",rule.id),
+            "inboundTag":tags,"domain":[domain.pattern()],"outboundTag":"wgates-block"}),
+        );
+    }
+    routes
+}
+
+fn verify_scoped_routes(
+    client: &Client,
+    config: &Config,
+    matrix: &Matrix,
+    tags: &[String],
+) -> io::Result<()> {
+    for (domain, _) in crate::domain::rules(config) {
+        let mut names = vec![domain.name.clone()];
+        if !domain.exact {
+            names.push(format!("wgates-check.{}", domain.name));
+        }
+        for name in names {
+            let rule = crate::domain::winner(config, &name).unwrap();
+            let group = config
+                .groups
+                .iter()
+                .find(|group| group.id == rule.group_id)
+                .unwrap();
+            for protocol in ["tcp", "udp"] {
+                let expected = group
+                    .primary
+                    .as_ref()
+                    .filter(|_| allowed(matrix, &group.id, &format!("{protocol}_ipv4")))
+                    .map(|id| format!("wgates-out-{id}"))
+                    .unwrap_or_else(|| "wgates-block".to_owned());
+                for tag in tags {
+                    if client.route_context(tag, "", Some(&name), None, protocol, 443)? != expected
+                    {
+                        return Err(io::Error::other(
+                            "running scoped domain selects an unexpected outbound",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn render(
@@ -591,7 +704,13 @@ fn render(
         .collect::<Vec<_>>();
     let mut ingress = tags.to_vec();
     ingress.push(PROBE_TAG.to_owned());
-    let mut rules = vec![previous[0].clone()];
+    let scoped = input.config.scope.is_some();
+    let prefix = if scoped {
+        blocking_prefix(template, &previous)
+    } else {
+        1
+    };
+    let mut rules = previous[..prefix].to_vec();
     for connection in &input.config.connections {
         let Some(user) = proxy.connection_users.get(&connection.id) else {
             continue;
@@ -604,6 +723,14 @@ fn render(
                 );
                 rules.push(json!({"type":"field","ruleTag":format!("wgates-check-{}-{protocol}-ipv{family}",connection.id),"inboundTag":[PROBE_TAG],"user":[user],"network":protocol,"ip":[network],"outboundTag":if permitted{crate::native::diagnostic_tag(connection)}else{"wgates-block".into()}}));
             }
+        }
+        if let Some(names) = crate::scope::names(&input.config, connection) {
+            let patterns = names
+                .destinations
+                .iter()
+                .map(|name| crate::policy::Domain::parse(name).map(|d| d.pattern()))
+                .collect::<io::Result<Vec<_>>>()?;
+            rules.push(json!({"type":"field","ruleTag":format!("wgates-check-{}-name",connection.id),"inboundTag":[PROBE_TAG],"user":[user],"domain":patterns,"network":"tcp","outboundTag":crate::native::diagnostic_tag(connection)}));
         }
         rules.push(json!({"type":"field","ruleTag":format!("wgates-check-{}-block",connection.id),"inboundTag":[PROBE_TAG],"user":[user],"outboundTag":"wgates-block"}));
     }
@@ -625,7 +752,11 @@ fn render(
         }
         rules.push(json!({"type":"field","ruleTag":format!("wgates-probe-{group_id}-block"),"inboundTag":[PROBE_TAG],"user":[user],"outboundTag":"wgates-block"}));
     }
-    rules.extend(crate::domain::render(input, template, &ingress, matrix)?);
+    if scoped {
+        rules.extend(scoped_domains(input, tags, matrix));
+    } else {
+        rules.extend(crate::domain::render(input, template, &ingress, matrix)?);
+    }
     let mut ordered = input
         .config
         .rules
@@ -653,10 +784,20 @@ fn render(
         }
         rules.push(json!({"type":"field","ruleTag":format!("wgates-{}-block",rule.id),"inboundTag":ingress,"ip":[rule.destination],"outboundTag":"wgates-block"}));
     }
-    rules.push(json!({"type":"field","ruleTag":"wgates-unmatched","inboundTag":ingress,"outboundTag":"wgates-direct"}));
-    rules.extend(previous.into_iter().skip(1));
+    if !scoped {
+        rules.push(json!({"type":"field","ruleTag":"wgates-unmatched","inboundTag":ingress,"outboundTag":"wgates-direct"}));
+    }
+    rules.extend(previous.into_iter().skip(prefix));
     template["routing"]["rules"] = json!(rules);
-    crate::domain::normalise_panel_dns(template)?;
+    if !scoped {
+        crate::domain::normalise_panel_dns(template)?;
+    } else if let Some(servers) = template
+        .get_mut("dns")
+        .and_then(|dns| dns.get_mut("servers"))
+        .and_then(Value::as_array_mut)
+    {
+        servers.retain(|server| !owned(server));
+    }
     Ok(result)
 }
 
@@ -830,7 +971,7 @@ impl Service {
             return self.events.list(request.get("limit")).map(Some);
         }
         if command == "routing.diagnose" {
-            return self.diagnose(request, store.config(), stream);
+            return self.diagnose(request, &crate::scope::effective(store.config()), stream);
         }
         if command == "routing.status" {
             let busy = self.busy();
@@ -1185,6 +1326,7 @@ fn execute(
             .iter()
             .filter(|c| crate::native::is_native(&c.protocol))
         {
+            let names_digest = crate::native::names_digest(&input.config, connection)?;
             let generation = previous
                 .as_ref()
                 .and_then(|w| {
@@ -1195,6 +1337,7 @@ fn execute(
                             old.id == connection.id && old.profile_ref == connection.profile_ref
                         })
                         .and_then(|_| w.native.get(&connection.id))
+                        .filter(|prepared| prepared.names_digest == names_digest)
                 })
                 .map(|p| p.generation.clone());
             let generation = match generation {
@@ -1318,12 +1461,17 @@ fn execute(
                 .native_intents
                 .get(&connection.id)
                 .ok_or_else(|| invalid("plan predates native preparation; preview again"))?;
-            let value = native.call(json!({"command":"prepare","id":connection.id,"generation":generation,"profile":input.profiles[&connection.id]}))?;
+            let mut request = json!({"command":"prepare","id":connection.id,"generation":generation,"profile":input.profiles[&connection.id]});
+            if let Some(names) = crate::scope::names(&input.config, connection) {
+                request["names"] = json!(names);
+            }
+            let value = native.call(request)?;
             let prepared: crate::native::Prepared =
                 serde_json::from_value(value).map_err(|_| invalid("invalid native preparation"))?;
             if prepared.id != connection.id
                 || prepared.generation != *generation
                 || prepared.profile_digest != digest(&input.profiles[&connection.id])?
+                || prepared.names_digest != crate::native::names_digest(&input.config, connection)?
             {
                 return Err(invalid(
                     "native preparation does not match requested profile",
@@ -1795,6 +1943,9 @@ fn verify_routes(
             }
         }
     }
+    if config.scope.is_some() {
+        return verify_scoped_routes(client, config, matrix, ingress);
+    }
     crate::domain::verify_routes(client, config, matrix, ingress)?;
     for address in ["198.51.100.254", "2001:db8:ffff::1"] {
         if winner(config, address.parse().unwrap()).is_none() {
@@ -1925,8 +2076,18 @@ fn recover(
                 let prepared: crate::native::Prepared =
                     serde_json::from_value(value["prepared"].clone())
                         .map_err(|_| invalid("invalid native preparation"))?;
+                let connection = journal
+                    .plan
+                    .input
+                    .config
+                    .connections
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .ok_or_else(|| invalid("native recovery connection missing"))?;
                 if &prepared.id != id
                     || prepared.profile_digest != digest(&journal.plan.input.profiles[id])?
+                    || prepared.names_digest
+                        != crate::native::names_digest(&journal.plan.input.config, connection)?
                 {
                     return Err(invalid(
                         "native recovery resource does not match the recorded profile",
@@ -2516,7 +2677,7 @@ fn health_cycle(
             &client,
             &working.effective_config(),
             &working.matrix,
-            &ingress(&working.snapshot)?,
+            &ingress(&working.snapshot, &working.config)?,
         ) {
             return if crate::panel::read_unavailable(&error) {
                 Err(error)
@@ -2682,7 +2843,7 @@ fn health_cycle(
                 &effective,
                 &working.proxy,
                 &matrix,
-                &ingress(&working.snapshot)?,
+                &ingress(&working.snapshot, &working.config)?,
                 None,
             )
             .is_ok()
@@ -2701,7 +2862,7 @@ fn health_cycle(
         profiles: working.profiles.clone(),
         native: working.native.clone(),
     };
-    let ingress = ingress(&working.snapshot)?;
+    let ingress = ingress(&working.snapshot, &working.config)?;
     let candidate = render(&input, &working.snapshot, &working.proxy, &ingress, &matrix)?;
     let previous: Working = read(&root.join("working.json"))?;
     let plan = Plan {
@@ -2823,4 +2984,84 @@ fn health_cycle(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_render_preserves_panel_policy_and_blocks_unverified_names() {
+        let config = serde_json::from_value(json!({
+            "schema_version":2, "revision":1, "connections":[],
+            "groups":[
+                {"id":"g1","name":"Panel route","revision":1},
+                {"id":"g2","name":"Forti route","revision":1,"primary":"c3","hosts":{"app.example":"10.2.3.4"}}
+            ],
+            "rules":[
+                {"id":"r1","destination":"elsewhere.example","group_id":"g1","revision":1},
+                {"id":"r2","destination":"app.example","group_id":"g2","revision":1}
+            ],
+            "scope":{"ingress_tags":["work"],"group_ids":["g2"]}
+        })).unwrap();
+        let base = Snapshot {
+            template: json!({
+                "dns":{"servers":["1.1.1.1"]},
+                "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"blocked","protocol":"blackhole"}],
+                "routing":{"domainStrategy":"AsIs","rules":[
+                    {"type":"field","inboundTag":["api"],"outboundTag":"api"},
+                    {"type":"field","ip":["geoip:private"],"outboundTag":"blocked"},
+                    {"type":"field","protocol":["bittorrent"],"outboundTag":"blocked"},
+                    {"type":"field","domain":["domain:elsewhere.example"],"outboundTag":"direct"}
+                ]}
+            }),
+            outbound_test_url: String::new(),
+            inbounds: vec![
+                json!({"tag":"work","enable":true,"protocol":"vless"}),
+                json!({"tag":"personal","enable":true,"protocol":"vless"}),
+            ],
+        };
+        let input = Input {
+            config: crate::scope::effective(&config),
+            profiles: BTreeMap::new(),
+            native: Default::default(),
+        };
+        let proxy = Proxy {
+            port: 1080,
+            user: "probe".into(),
+            password: "example".into(),
+            group_users: BTreeMap::new(),
+            connection_users: BTreeMap::new(),
+        };
+        let tags = ingress(&base, &input.config).unwrap();
+        assert_eq!(tags, ["work"]);
+        let unavailable = render(&input, &base, &proxy, &tags, &Matrix::new()).unwrap();
+        assert_eq!(
+            unavailable.template["routing"]["rules"][3]["outboundTag"],
+            "wgates-block"
+        );
+        let matrix = BTreeMap::from([(
+            "g2".into(),
+            BTreeMap::from([("tcp_ipv4".into(), "verified".into())]),
+        )]);
+        let active = render(&input, &base, &proxy, &tags, &matrix).unwrap();
+        assert_eq!(active.template["dns"], base.template["dns"]);
+        let rules = active.template["routing"]["rules"].as_array().unwrap();
+        let original = rules
+            .iter()
+            .filter(|rule| !owned(rule))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(json!(original), base.template["routing"]["rules"]);
+        assert_eq!(rules[3]["inboundTag"], json!(["work"]));
+        assert_eq!(rules[3]["domain"], json!(["domain:app.example"]));
+        assert_eq!(rules[3]["network"], "tcp");
+        assert_eq!(rules[3]["outboundTag"], "wgates-out-c3");
+        assert_eq!(rules[4]["outboundTag"], "wgates-block");
+        assert!(
+            rules
+                .iter()
+                .all(|rule| rule["ruleTag"] != "wgates-unmatched")
+        );
+    }
 }

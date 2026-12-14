@@ -15,6 +15,7 @@ mod policy;
 mod probe;
 mod profile;
 mod routing;
+mod scope;
 mod store;
 mod wireguard;
 
@@ -43,7 +44,7 @@ Usage:
   wgates status [--socket PATH]
   wgates group create --name NAME [--socket PATH]
   wgates group list|show ID|delete ID [--socket PATH]
-  wgates group update ID [--name NAME] [--primary CONNECTION_ID|-] [--probe-file PATH|-] [--fallbacks ID,...|-] [--healthcheck-file PATH|-]
+  wgates group update ID [--name NAME] [--primary CONNECTION_ID|-] [--probe-file PATH|-] [--fallbacks ID,...|-] [--healthcheck-file PATH|-] [--hosts-file PATH|-]
   wgates connection import --group ID --name NAME --protocol vless|openvpn|forti|wireguard|netbird --file PATH|- [--dns URI] [--capabilities LIST|all|none]
   wgates connection verify ID
   wgates connection login ID [--file PATH|-] [--remember]
@@ -55,6 +56,7 @@ Usage:
   wgates rule show ID|update ID [--group ID] [--destination DOMAIN_OR_IP_OR_CIDR]|delete ID
   wgates panel configure --file PATH|-
   wgates panel preflight
+  wgates routing scope --file PATH|-
   wgates routing preview|status
   wgates routing diagnose HOST_OR_IP --capability tcp_ipv4|udp_ipv4|tcp_ipv6|udp_ipv6 [--probe]
   wgates routing logs [--limit N]
@@ -362,7 +364,7 @@ fn handle(
         }
         Ok(request) if request["command"].as_str() != Some("status") => {
             let command = request["command"].as_str().unwrap_or("");
-            if command.starts_with("routing.")
+            if (command.starts_with("routing.") && command != "routing.scope")
                 || command.starts_with("panel.")
                 || command == "connection.verify"
                 || matches!(

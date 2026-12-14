@@ -468,3 +468,27 @@ fn routing_status_redacts_saved_internal_errors() {
     assert!(!status.to_string().contains(sentinel));
     assert!(std::fs::read_to_string(path).unwrap().contains(sentinel));
 }
+
+#[test]
+fn scoped_routing_and_hosts_can_be_configured_with_cli_stdin() {
+    let mut service = Service::start();
+    let group = ok(&service, &["group", "create", "--name", "Company"], None);
+    let id = group["data"]["id"].as_str().unwrap();
+    let hosts = ok(
+        &service,
+        &["group", "update", id, "--hosts-file", "-"],
+        Some("10.2.3.4 APP.example."),
+    );
+    assert_eq!(hosts["data"]["hosts"]["app.example"], "10.2.3.4");
+    let payload = serde_json::json!({"ingress_tags":["work"],"group_ids":[id]}).to_string();
+    let scope = ok(
+        &service,
+        &["routing", "scope", "--file", "-"],
+        Some(&payload),
+    );
+    assert_eq!(scope["data"]["ingress_tags"][0], "work");
+    assert!(service.stop().success());
+    service.start_again();
+    let loaded = ok(&service, &["group", "show", id], None);
+    assert_eq!(loaded["data"]["hosts"]["app.example"], "10.2.3.4");
+}

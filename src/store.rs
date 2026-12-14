@@ -27,6 +27,8 @@ pub struct Group {
     pub fallbacks: Vec<String>,
     #[serde(default)]
     pub healthcheck: Option<crate::health::Healthcheck>,
+    #[serde(default, skip_serializing_if = "crate::scope::Hosts::is_empty")]
+    pub hosts: crate::scope::Hosts,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -53,6 +55,8 @@ pub struct Config {
     pub connections: Vec<Connection>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::scope::RoutingScope>,
 }
 
 pub struct Store {
@@ -126,6 +130,7 @@ impl Store {
                 groups: Vec::new(),
                 connections: Vec::new(),
                 rules: Vec::new(),
+                scope: None,
             },
             Err(error) => return Err(error),
         };
@@ -204,6 +209,7 @@ impl Store {
                 ));
             }
         }
+        crate::scope::validate_config(&config)?;
         crate::health::validate_groups(&config)?;
         let mut destinations = std::collections::HashSet::new();
         for rule in &config.rules {
@@ -278,6 +284,7 @@ impl Store {
     pub fn dispatch(&mut self, request: &Value) -> io::Result<Value> {
         let command = text(&request["command"])?;
         let fields: &[&str] = match command {
+            "routing.scope" => &["scope"],
             "group.create" => &["name"],
             "group.list" => &["offset", "list_revision", "observed_digest", "page_size"],
             "group.show" | "connection.show" => &["id"],
@@ -289,6 +296,7 @@ impl Store {
                 "probes",
                 "fallbacks",
                 "healthcheck",
+                "hosts",
             ],
             "rule.create" => &["group_id", "destination"],
             "rule.list" => &["group_id", "offset", "list_revision", "page_size"],
@@ -399,6 +407,14 @@ impl Store {
             .ok_or_else(|| invalid("configuration revision exhausted"))?;
         let mut new_profile = None;
         let result = match command {
+            "routing.scope" => {
+                let value = request
+                    .get("scope")
+                    .ok_or_else(|| invalid("routing scope is required"))?;
+                config.scope = serde_json::from_value(value.clone())
+                    .map_err(|_| invalid("invalid routing scope"))?;
+                json!(config.scope)
+            }
             "group.create" => {
                 let name = name(&request["name"])?;
                 if config.groups.iter().any(|g| g.name == name) {
@@ -412,6 +428,7 @@ impl Store {
                     probes: Probes::default(),
                     fallbacks: Vec::new(),
                     healthcheck: None,
+                    hosts: Default::default(),
                 };
                 config.groups.push(group.clone());
                 json!(group)
@@ -439,9 +456,16 @@ impl Store {
                     }
                     json!(config.groups.remove(index))
                 } else {
-                    if ["name", "primary", "probes", "fallbacks", "healthcheck"]
-                        .iter()
-                        .all(|k| request.get(k).is_none())
+                    if [
+                        "name",
+                        "primary",
+                        "probes",
+                        "fallbacks",
+                        "healthcheck",
+                        "hosts",
+                    ]
+                    .iter()
+                    .all(|k| request.get(k).is_none())
                     {
                         return Err(invalid("update requires name, primary or probes"));
                     }
@@ -481,6 +505,10 @@ impl Store {
                     if let Some(value) = request.get("healthcheck") {
                         config.groups[index].healthcheck = serde_json::from_value(value.clone())
                             .map_err(|_| invalid("invalid healthcheck configuration"))?;
+                    }
+                    if let Some(value) = request.get("hosts") {
+                        config.groups[index].hosts = serde_json::from_value(value.clone())
+                            .map_err(|_| invalid("invalid group hosts"))?;
                     }
                     config.groups[index].revision = revision;
                     json!(config.groups[index])
@@ -655,6 +683,7 @@ impl Store {
             }
             _ => return Err(invalid("unsupported command")),
         };
+        crate::scope::validate_config(&config)?;
         crate::health::validate_groups(&config)?;
         config.revision = revision;
         config.schema_version = 2;
@@ -862,7 +891,8 @@ impl Store {
     pub fn routing_input(&self) -> io::Result<crate::routing::Input> {
         let mut profiles = std::collections::BTreeMap::new();
         let mut total = 0;
-        for connection in &self.config.connections {
+        let config = crate::scope::effective(&self.config);
+        for connection in &config.connections {
             let bytes = private_read(
                 &self.root.join("secrets").join(&connection.profile_ref),
                 MAX_PROFILE,
@@ -880,7 +910,7 @@ impl Store {
             );
         }
         Ok(crate::routing::Input {
-            config: self.config.clone(),
+            config,
             profiles,
             native: Default::default(),
         })

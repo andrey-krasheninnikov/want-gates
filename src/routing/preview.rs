@@ -108,6 +108,7 @@ pub(super) fn summary(plan: &Plan, working: Option<&Working>) -> Value {
             let old_check = old.healthcheck.as_ref();
             let new_check = new.healthcheck.as_ref();
             [
+                (old.hosts != new.hosts, "Static hosts changed"),
                 (
                     old.probes != new.probes,
                     "Transport or DNS verification probes changed",
@@ -166,7 +167,7 @@ pub(super) fn summary(plan: &Plan, working: Option<&Working>) -> Value {
         "changes": changeset,
         "base_revision": before.map(|config| config.revision),
         "prepared_connection_count": after.connections.len(),
-        "unmatched": "direct",
+        "unmatched": if after.scope.is_some() { "panel" } else { "direct" },
         "unverified": "blocked",
         "sessions_may_interrupt": true,
     })

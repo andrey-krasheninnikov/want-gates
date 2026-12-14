@@ -13,7 +13,7 @@ from pathlib import Path
 import routing_smoke as stand
 
 
-def acceptance(context, legacy=False):
+def acceptance(context, legacy=False, scoped=False):
     control, prefix = context['control'], context['prefix']
     runtime, state = Path('/run') / f'{prefix}-native', Path('/var/lib') / f'{prefix}-native'
     unit = Path('/run/systemd/system') / f'{prefix}-native.service'
@@ -94,6 +94,9 @@ with open(sys.argv[1], 'w', buffering=1) as events:
         connection = control('connection', 'import', '--group', group, '--name', 'Forti native', '--protocol', 'forti', '--file', '-', payload=profile)['data']['id']
         control('group', 'update', group, '--primary', connection, '--probe-file', '-', payload=dict(tcp_ipv4=dict(url='http://10.220.0.10:18080/forti'),udp_ipv4=dict(server='10.220.0.10:15353',query_name='probe.example.test',query_type='A'),dns=dict(query_name='v4.corp.test',query_type='A')))
         control('rule','create','--group',group,'--destination','corp.test')
+        if scoped:
+            scoped_recovery(context, group, connection, set_mode)
+            return
         ipv6_rule = control('rule','create','--group',group,'--destination','fd42:220::/64')['data']['id']
         control('rule', 'create', '--group', group, '--destination', '10.220.0.0/24')
         preview = control('routing', 'preview')['data']
@@ -578,6 +581,62 @@ with open(sys.argv[1], 'w', buffering=1) as events:
             if p.exists(): shutil.rmtree(p)
 
 
+def scoped_recovery(context, group, connection, set_mode):
+    control = context['control']
+    flag = context['fault_flag']
+
+    def wait_for(predicate, seconds=30):
+        deadline = time.monotonic() + seconds
+        while True:
+            status = control('routing','status')['data']
+            current = control('connection','show',connection)['data']
+            if predicate(status, current):
+                return status
+            assert time.monotonic() < deadline, (status['health'], current['native_runtime'])
+            time.sleep(.1)
+
+    def visit(marker):
+        return stand.run('ip','netns','exec',context['names']['client'],'curl',
+                         '--noproxy','','--socks5-hostname','127.0.0.1:10880','--max-time','2','-fsS',
+                         'http://v4.corp.test:18080/'+marker)
+
+    policy = dict(target='http://health.corp.test:18080/health',required_capabilities=['tcp_ipv4'],
+                  interval_seconds=1,timeout_seconds=1,failure_threshold=2,recovery_threshold=3)
+    control('group','update',group,'--primary',connection,'--healthcheck-file','-',payload=policy)
+    control('group','update',group,'--hosts-file','-',
+            payload='10.220.0.10 health.corp.test v4.corp.test\n')
+    rows = context['api']('inbounds/list')
+    (ingress,) = [row['tag'] for row in rows if row['enable'] and row['protocol']=='vless']
+    control('routing','scope','--file','-',payload=dict(ingress_tags=[ingress],group_ids=[group]))
+    plan = control('routing','preview')['data']['plan_id']
+    control('routing','apply',plan)
+    action = control('connection','login',connection)['data']
+    control('connection','login',connection,'--file','-','--remember',
+            payload=dict(challenge_id=action['challenge_id'],username='forti-user',password='forti-password-marker'))
+
+    def admitted(status, current):
+        health = status['health']
+        return not health['error'] and health['plan_id'] == plan and current['native_runtime']['admitted']
+
+    wait_for(admitted)
+    first = visit('scoped-before-outage')
+    assert first.returncode == 0 and json.loads(first.stdout)['peer'] == '10.211.0.1'
+    flag.write_text('unavailable')
+    wait_for(lambda status, _: status['health']['error'] == 'panel_read_unavailable')
+    set_mode(dict(mode='password',disconnect=True))
+    visit('scoped-drop')
+    wait_for(lambda _, current: current['native_runtime']['reason'] == 'native_tunnel_down')
+    assert visit('scoped-blocked').returncode != 0
+    set_mode(dict(mode='password'))
+    flag.write_text('')
+    wait_for(admitted, seconds=45)
+    final = visit('scoped-after-outage')
+    assert final.returncode == 0 and json.loads(final.stdout)['peer'] == '10.211.0.1'
+    print('Scoped Forti hosts and VLESS routing survive PPP and panel loss without reapplying',flush=True)
+
+
 if __name__ == '__main__':
-    assert sys.argv[3:] in ([],['--legacy-client']), 'unknown Forti stand option'
-    stand.main(sys.argv[1], sys.argv[2], native_acceptance=lambda context: acceptance(context,legacy=bool(sys.argv[3:])))
+    flags = sys.argv[3:]
+    assert len(set(flags)) == len(flags) and set(flags) <= {'--legacy-client', '--scoped-recovery'}
+    stand.main(sys.argv[1], sys.argv[2], native_acceptance=lambda context:
+               acceptance(context,legacy='--legacy-client' in flags,scoped='--scoped-recovery' in flags))
