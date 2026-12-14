@@ -314,6 +314,31 @@ fn transport_at(
             "not_rechecked".to_owned()
         } else {
             let result: Option<io::Result<()>> = match capability {
+                "tcp_ipv4" if !group.hosts.is_empty() => group.healthcheck.as_ref().map(|check| {
+                    (|| {
+                        let url = url::Url::parse(&check.target)
+                            .map_err(|_| invalid("invalid target"))?;
+                        let host = url
+                            .host_str()
+                            .ok_or_else(|| invalid("missing target host"))?;
+                        let port = url
+                            .port_or_known_default()
+                            .ok_or_else(|| invalid("missing target port"))?;
+                        if client.route_context(PROBE_TAG, "", Some(host), email, "tcp", port)?
+                            != crate::native::diagnostic_tag(connection)
+                        {
+                            return Err(invalid("running scoped diagnostic route changed"));
+                        }
+                        target_http(
+                            check,
+                            &group_proxy,
+                            &[],
+                            deadline.unwrap_or_else(|| {
+                                Instant::now() + Duration::from_secs(check.timeout_seconds)
+                            }),
+                        )
+                    })()
+                }),
                 "tcp_ipv4" | "tcp_ipv6" => {
                     let probe = if capability == "tcp_ipv4" {
                         &group.probes.tcp_ipv4
@@ -422,6 +447,9 @@ pub fn check(
         };
         matrix.insert(group.id.clone(), results);
     }
+    if config.scope.is_some() {
+        return Ok(matrix);
+    }
     for group in config.groups.iter().filter(|g| {
         crate::domain::rules(config)
             .iter()
@@ -516,6 +544,9 @@ fn connection_at(
         .find(|g| g.id == connection.group_id)
         .ok_or_else(|| invalid("connection group missing"))?;
     let mut results = transport_at(client, connection, group, proxy, None, deadline)?;
+    if config.scope.is_some() {
+        return Ok(results);
+    }
     let reason = match (&connection.dns, &group.probes.dns) {
         (None, _) => "dns_missing".to_owned(),
         (_, None) => "probe_missing".to_owned(),
@@ -769,8 +800,15 @@ fn target_http(
         let mut config = ureq::Agent::config_builder()
             .proxy(Some(
                 ureq::Proxy::new(&format!(
-                    "socks5://{}:{}@127.0.0.1:{}",
-                    proxy.user, proxy.password, proxy.port
+                    "{}://{}:{}@127.0.0.1:{}",
+                    if addresses.is_empty() {
+                        "socks5h"
+                    } else {
+                        "socks5"
+                    },
+                    proxy.user,
+                    proxy.password,
+                    proxy.port
                 ))
                 .map_err(|_| invalid("invalid probe proxy"))?,
             ))
@@ -869,6 +907,24 @@ fn health_at(
         .ok_or_else(|| invalid("healthcheck missing"))?;
     let bounded = client.until(deadline);
     let client = &bounded;
+    if config.scope.is_some() {
+        let mut results = connection_at(client, config, connection, proxy, Some(deadline))?;
+        let healthy = check.required_capabilities.iter().all(|capability| {
+            results
+                .get(capability)
+                .is_some_and(|state| state == "verified")
+        });
+        results.insert(
+            "health".into(),
+            if healthy {
+                "verified"
+            } else {
+                "capability_missing"
+            }
+            .into(),
+        );
+        return Ok(results);
+    }
     let user = proxy
         .connection_users
         .get(&connection.id)

@@ -76,6 +76,35 @@ TCP and UDP over IPv4 require separate successful probes. IPv6 is unsupported
 and blocked, even if the connection's configured capability limit includes it.
 See [routing](routing.md) for fallback, admission and recovery.
 
+## Scoped routing with hosts
+
+Use a routing scope to add Forti domain routes to selected VLESS inbounds.
+The panel API and leading blocking rules take precedence. Traffic outside the
+scope follows the panel routing policy. The scope selects the groups included
+in the applied Want Gates policy.
+
+Upload a UTF-8 hosts file with one IPv4 address and one or more names per line.
+Add a domain rule for each name, configure an HTTP or HTTPS healthcheck on a
+covered name with required capability `tcp_ipv4`, and select the scope.
+
+```sh
+wgates group update GROUP_ID --hosts-file hosts --healthcheck-file health.json
+wgates rule create --group GROUP_ID --destination app.example.net
+wgates routing scope --file scope.json
+wgates routing preview
+```
+
+Set `scope.json` to an object such as
+`{"ingress_tags":["work-tag"],"group_ids":["GROUP_ID"]}`. Use the 3x-ui inbound
+tag. Apply the reviewed plan, then authenticate as described below. Automatic
+healthchecks admit the path after successful authentication and resource checks.
+
+Clients send the destination name in VLESS. The native bridge resolves exact
+hosts entries to their configured IPv4 addresses. For other names under covered
+suffixes, it uses the Forti resolver, when available. It blocks unresolved
+destinations. Ordinary client DNS and connections to bare IPs follow the panel
+policy. The group hosts file is separate from the gateway's system hosts file.
+
 ## Authentication
 
 Use `connection login CONNECTION_ID` to obtain the current `challenge_id` and

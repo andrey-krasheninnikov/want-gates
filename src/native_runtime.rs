@@ -42,6 +42,8 @@ struct Endpoint {
 struct Record {
     prepared: Prepared,
     profile: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    names: Option<crate::scope::Names>,
     namespace: String,
     interface: String,
     peer: String,
@@ -59,6 +61,12 @@ struct Record {
 }
 impl Record {
     fn validate(&self) -> io::Result<()> {
+        if let Some(names) = &self.names {
+            names.validate()?;
+            if self.profile["protocol"] != "forti" {
+                return Err(invalid("native names require Forti"));
+            }
+        }
         let p = &self.prepared;
         let address = match p.address {
             IpAddr::V4(ip) => ip,
@@ -78,6 +86,12 @@ impl Record {
         if !valid_id(&p.id)
             || !valid_generation(&p.generation)
             || p.profile_digest != crate::routing::digest(&self.profile)?
+            || p.names_digest
+                != self
+                    .names
+                    .as_ref()
+                    .map(crate::routing::digest)
+                    .transpose()?
             || self.namespace != format!("wgates-{}", p.generation)
             || self.interface != format!("wgn{}", &p.generation[..10])
             || self.peer != format!("wgp{}", &p.generation[..10])
@@ -804,14 +818,28 @@ impl Runtime {
             _ => Err(invalid("unsupported native preflight protocol")),
         }
     }
-    fn prepare(&mut self, id: &str, generation: &str, value: &Value) -> io::Result<Value> {
+    fn prepare(
+        &mut self,
+        id: &str,
+        generation: &str,
+        value: &Value,
+        names: Option<crate::scope::Names>,
+    ) -> io::Result<Value> {
         if !valid_id(id) || !valid_generation(generation) {
             return Err(invalid("invalid native connection or generation identity"));
         }
         let digest = crate::routing::digest(value)?;
+        if let Some(names) = &names {
+            names.validate()?;
+            if value["protocol"] != "forti" {
+                return Err(invalid("native names require Forti"));
+            }
+        }
+        let names_digest = names.as_ref().map(crate::routing::digest).transpose()?;
         if let Some(instance) = self.instances.get(generation) {
             if instance.record.prepared.id != id
                 || instance.record.prepared.profile_digest != digest
+                || instance.record.prepared.names_digest != names_digest
             {
                 return Err(invalid(
                     "native generation already belongs to different input",
@@ -893,6 +921,7 @@ impl Runtime {
             id: id.into(),
             generation: generation.into(),
             profile_digest: digest,
+            names_digest,
             address: IpAddr::V4(peer),
             data_port: 22100,
             probe_port: 22101,
@@ -902,6 +931,7 @@ impl Runtime {
         let mut record = Record {
             prepared,
             profile: value.clone(),
+            names,
             namespace: format!("wgates-{generation}"),
             interface: format!("wgn{}", &generation[..10]),
             peer: format!("wgp{}", &generation[..10]),
@@ -1513,7 +1543,10 @@ impl Runtime {
         }
         let p = &instance.record.prepared;
         let inbounds = [("data", p.data_port, false), ("diagnostic", p.probe_port, true)].into_iter().map(|(tag, port, diagnostic)| json!({"tag":tag,"listen":p.address.to_string(),"port":port,"protocol":"vless","settings":{"clients":[{"id":p.bridge_id(diagnostic)}],"decryption":"none"},"streamSettings":{"network":"raw","security":"none"}})).collect::<Vec<_>>();
-        let value = json!({"log":{"loglevel":"none"},"inbounds":inbounds,"outbounds":[{"tag":"tunnel","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["0.0.0.0/0","::/0"]}]}},{"tag":"block","protocol":"blackhole"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","domain":["regexp:.+"],"outboundTag":"block"},{"type":"field","inboundTag":["data"],"outboundTag":if gate{"tunnel"}else{"block"}}]}});
+        let mut value = json!({"log":{"loglevel":"none"},"inbounds":inbounds,"outbounds":[{"tag":"tunnel","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["0.0.0.0/0","::/0"]}]}},{"tag":"block","protocol":"blackhole"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","domain":["regexp:.+"],"outboundTag":"block"},{"type":"field","inboundTag":["data"],"outboundTag":if gate{"tunnel"}else{"block"}}]}});
+        if let Some(names) = &instance.record.names {
+            crate::scope::configure_bridge(&mut value, names, instance.dns.as_deref(), gate)?;
+        }
         let path = self.directory.join(&p.generation).join("proxy.json");
         private_write(&path, &value)?;
         instance.proxy = Some(namespace_child(
@@ -1858,6 +1891,9 @@ impl Runtime {
         if let Some(driver) = i.forti.as_mut() {
             if let Some(child) = i.client.as_mut() {
                 let dns = driver.poll(&i.record, &mut i.auth, child)?;
+                if i.record.names.is_some() && i.dns != dns {
+                    i.proxy_gate = None;
+                }
                 if i.dns.is_some() && i.dns != dns {
                     i.auth.session = random_id()?;
                     i.admitted_session = None;
@@ -1976,7 +2012,7 @@ impl Runtime {
         let fields: &[&str] = match command {
             "preflight" => &["protocols"],
             "list" => &[],
-            "prepare" => &["id", "generation", "profile"],
+            "prepare" => &["id", "generation", "profile", "names"],
             "state" | "auth-status" | "logout" | "restart" | "forget-auth" | "release" => {
                 &["generation"]
             }
@@ -2027,6 +2063,13 @@ impl Runtime {
                 request["id"].as_str().unwrap_or(""),
                 generation,
                 &request["profile"],
+                request
+                    .get("names")
+                    .map(|value| {
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| invalid("invalid native names"))
+                    })
+                    .transpose()?,
             );
         }
         let mut i = self

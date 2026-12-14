@@ -6,6 +6,20 @@ use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+fn read_bounded(path: &OsString, limit: usize) -> io::Result<Vec<u8>> {
+    let source: Box<dyn Read> = if path == "-" {
+        Box::new(io::stdin())
+    } else {
+        Box::new(std::fs::File::open(path)?)
+    };
+    let mut bytes = Vec::new();
+    source.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid("input file exceeds size limit"));
+    }
+    Ok(bytes)
+}
+
 pub fn run(kind: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let action = args
         .next()
@@ -23,10 +37,11 @@ pub fn run(kind: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<(
             "--probe-file",
             "--fallbacks",
             "--healthcheck-file",
+            "--hosts-file",
         ],
         ("rule", "create" | "update") => &["--group", "--destination"],
         ("rule", "list") => &["--group"],
-        ("panel", "configure") => &["--file"],
+        ("panel", "configure") | ("routing", "scope") => &["--file"],
         ("panel", "preflight") | ("routing", "preview" | "status" | "apply" | "recover") => &[],
         ("routing", "diagnose") => &["--capability", "--probe"],
         ("routing", "logs") => &["--limit"],
@@ -170,6 +185,18 @@ pub fn run(kind: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<(
             json!(value.split(',').collect::<Vec<_>>())
         };
     }
+    if let Some(path) = options.get("--hosts-file") {
+        let bytes = read_bounded(path, crate::scope::MAX_HOSTS_FILE)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid("hosts file must be UTF-8"))?;
+        request["hosts"] = json!(crate::scope::parse_hosts(text)?);
+    }
+    if kind == "routing" && action == "scope" {
+        let path = options
+            .get("--file")
+            .ok_or_else(|| invalid("--file is required"))?;
+        request["scope"] = serde_json::from_slice(&read_bounded(path, 64 * 1024)?)
+            .map_err(|_| invalid("invalid routing scope JSON"))?;
+    }
     for (option, field) in [
         ("--probe-file", "probes"),
         ("--healthcheck-file", "healthcheck"),
@@ -207,7 +234,10 @@ pub fn run(kind: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<(
             "import requires --name, --group, --protocol and --file",
         ));
     }
-    if let Some(path) = options.get("--file") {
+    if let Some(path) = options
+        .get("--file")
+        .filter(|_| !(kind == "routing" && action == "scope"))
+    {
         let source: Box<dyn Read> = if path == "-" {
             Box::new(io::stdin())
         } else {

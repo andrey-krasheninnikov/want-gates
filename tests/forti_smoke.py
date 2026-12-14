@@ -551,6 +551,49 @@ with open(sys.argv[1], 'w', buffering=1) as events:
         assert select.select([descriptor],[],[],0)[0], 'logout returned before its PPP descendant exited'
         print('Logout stops a PPP descendant even when its separate session ignores graceful termination',flush=True)
 
+        # Upgrade compatibility uses the same saved scope, group hosts and native record.
+        scoped_policy = dict(policy, required_capabilities=['tcp_ipv4'])
+        control('group','update',group,'--fallbacks','-','--healthcheck-file','-',payload=scoped_policy)
+        control('connection','delete',reserve)
+        for rule in control('rule','list')['data']:
+            if rule['group_id'] == group and '/' in rule['destination']:
+                control('rule','delete',rule['id'])
+        control('group','update',group,'--hosts-file','-',
+                payload='10.220.0.10 health.corp.test v4.corp.test\n')
+        rows = context['api']('inbounds/list')
+        ingress = next(row['tag'] for row in rows if row['enable'] and row['protocol']=='vless')
+        control('routing','scope','--file','-',payload=dict(ingress_tags=[ingress],group_ids=[group]))
+        scoped_plan = control('routing','preview')['data']['plan_id']
+        control('routing','apply',scoped_plan)
+        set_mode(dict(mode='certificate'))
+        control('connection','restart',connection)
+        await_auth('authenticated')
+        selected(connection)
+        traffic('v4.corp.test','10.211.0.1')
+        flag.write_text('unavailable')
+        deadline = time.monotonic() + 15
+        while control('routing','status')['data']['health']['error'] != 'panel_read_unavailable':
+            assert time.monotonic() < deadline
+            time.sleep(.1)
+        set_mode(dict(mode='certificate',disconnect=True))
+        stand.run('ip','netns','exec',context['names']['client'],'curl','--noproxy','','--socks5-hostname',
+                  '127.0.0.1:10880','--max-time','1','-fsS','http://v4.corp.test:18080/scoped-drop')
+        await_auth('unknown')
+        set_mode(dict(mode='certificate'))
+        flag.write_text('')
+        await_auth('authenticated',seconds=45)
+        deadline = time.monotonic() + 20
+        while True:
+            report = control('routing','status')['data']['health']
+            assert report['plan_id'] == scoped_plan, report
+            if not report['error']:
+                break
+            assert report['error'] == 'panel_read_unavailable' and time.monotonic() < deadline, report
+            time.sleep(.1)
+        selected(connection)
+        traffic('v4.corp.test','10.211.0.1')
+        print('Scoped Forti hosts and VLESS routing survive PPP and panel loss without reapplying',flush=True)
+
     finally:
         for process in [forwarding,sshd]:
             if process is not None and process.poll() is None:

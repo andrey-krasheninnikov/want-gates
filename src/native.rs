@@ -127,6 +127,8 @@ pub struct Prepared {
     pub id: String,
     pub generation: String,
     pub profile_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names_digest: Option<String>,
     pub address: std::net::IpAddr,
     pub data_port: u16,
     pub probe_port: u16,
@@ -218,6 +220,15 @@ pub fn diagnostic_tag(connection: &crate::store::Connection) -> String {
     )
 }
 
+pub fn names_digest(
+    config: &crate::store::Config,
+    connection: &crate::store::Connection,
+) -> io::Result<Option<String>> {
+    crate::scope::names(config, connection)
+        .as_ref()
+        .map(crate::routing::digest)
+        .transpose()
+}
 pub fn desired_digest(input: &crate::routing::Input) -> io::Result<String> {
     crate::routing::digest(&json!({"config":input.config,"profiles":input.profiles}))
 }

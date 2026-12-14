@@ -116,8 +116,22 @@ impl Destination {
         let connection = group.and_then(|g| crate::domain::connection(config, g));
         let reasons = matrix.get(&rule.group_id);
         let traffic_allowed = allowed(matrix, &rule.group_id, capability);
-        let dns_allowed =
-            !hostname || group.is_some_and(|g| crate::domain::usable(config, g, matrix));
+        let scoped = config.scope.is_some();
+        let static_host = match self {
+            Self::Host(name) if scoped => group.is_some_and(|group| group.hosts.contains_key(name)),
+            _ => false,
+        };
+        let effective_dns = connection.and_then(|c| c.dns.as_deref()).or_else(|| {
+            working
+                .and_then(|w| connection.and_then(|c| w.native_observations.get(&c.id)))
+                .and_then(|state| state.dns.as_deref())
+        });
+        let dns_allowed = !hostname
+            || if scoped {
+                static_host || effective_dns.is_some()
+            } else {
+                group.is_some_and(|g| crate::domain::usable(config, g, matrix))
+            };
         let capability_reason = reasons
             .and_then(|row| row.get(capability))
             .map_or("primary_missing", |reason| {
@@ -139,20 +153,20 @@ impl Destination {
             &rule.group_id,
             selected,
             capability,
-            hostname,
+            hostname && !scoped,
             reason,
             working,
         );
-        let resolver = connection
-            .and_then(|c| c.dns.as_deref())
-            .and_then(|value| crate::policy::Resolver::parse(value).ok());
+        let resolver = effective_dns.and_then(|value| crate::policy::Resolver::parse(value).ok());
         json!({
             "decision": if connection.is_some() && traffic_allowed && dns_allowed { "group" } else { "blocked" },
             "reason":reason,"rule_id":rule.id,"rule":rule.destination,
             "group_id":rule.group_id,"group_name":group.map(|g|&g.name),
             "connection":connection.map(|c|json!({"id":c.id,"name":c.name,"protocol":c.protocol})),
             "capability_reason":capability_reason,"candidates":candidates,"candidate_count":candidate_count,
-            "dns":if hostname {
+            "dns":if static_host {
+                json!({"mode":"static_hosts","reason":"exact_host"})
+            } else if hostname {
                 json!({"mode":if dns_allowed{"connection"}else{"blocked"},"reason":dns_reason,
                     "resolver_capability":resolver.map(|r|r.capability())})
             } else {json!({"mode":"not_required"})}
