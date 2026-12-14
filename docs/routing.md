@@ -382,6 +382,15 @@ corporate provider's live compatibility.
 
 ## Automatic group health and failover
 
+A temporary DNS, connection, timeout, or gateway error while reading the
+panel suspends healthchecks for 5, 15, 30 and then 60 seconds between retries.
+Before resuming, Want Gates checks the panel identity, saved configuration
+and routes in the running Xray. Configured traffic remains subject to its
+existing admission rules while the panel is unavailable. An incompatible
+panel, changed saved or running state, and an uncertain panel write require
+operator reconciliation. Inspect `routing status` for the reason and the next
+scheduled retry.
+
 Saving a healthcheck changes desired state. Preview and explicit apply activate
 it. A group without a healthcheck keeps manual primary selection. Ordered
 fallbacks must be distinct members of the group and exclude its primary.

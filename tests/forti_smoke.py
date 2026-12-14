@@ -434,11 +434,53 @@ with open(sys.argv[1], 'w', buffering=1) as events:
         assert failed['native_runtime']['reason']=='native_tunnel_down',failed
         selected(reserve)
         traffic('v4.dev.corp.test','10.212.0.1')
+        flag = context['fault_flag']
+        flag.write_text('unavailable')
+        deadline = time.monotonic() + 15
+        while control('routing','status')['data']['health']['error'] != 'panel_read_unavailable':
+            assert time.monotonic() < deadline, 'read-only panel failure did not suspend healthchecks'
+            time.sleep(.1)
         set_mode(dict(mode='certificate'))
+        flag.write_text('')
+        await_auth('authenticated', seconds=45)
+        deadline = time.monotonic() + 20
+        while True:
+            report = control('routing','status')['data']['health']
+            if not report['error']:
+                break
+            assert report['error'] == 'panel_read_unavailable' and time.monotonic() < deadline, report
+            time.sleep(.1)
+        recovered = selected(connection)
+        assert recovered['connections'][connection]['successes'] >= policy['recovery_threshold']
+        response = context['ns']('client','curl','--noproxy','','--socks5-hostname','127.0.0.1:10880',
+            '--max-time','4','--cacert',str(context['work']/'tls'/'ca.crt'),'-fsS',
+            'https://health.corp.test:18443/health')
+        assert json.loads(response.stdout)['peer'] == '10.211.0.1', response.stdout
+        traffic('v4.dev.corp.test','10.212.0.1')
+        print('Forti and panel outages recover through VLESS without an operator apply',flush=True)
+
+        def drop_tunnel():
+            set_mode(dict(mode='certificate',disconnect=True))
+            stand.run('ip','netns','exec',context['names']['client'],'curl','--noproxy','','--socks5-hostname',
+                      '127.0.0.1:10880','--max-time','1','-fsS','http://10.220.0.10:18080/forti-disconnect')
+            failed = await_auth('unknown')
+            assert failed['native_runtime']['reason'] == 'native_tunnel_down', failed
+            selected(reserve)
+
+        drop_tunnel()
+        set_mode(dict(mode='password', deny=True))
+        failed = await_auth('failed', seconds=45)
+        recovery = failed['native_runtime']['forti_recovery']
+        assert recovery == dict(state='operator_action',attempts=1,next_retry_at=None,reason='authentication_rejected'), recovery
+        set_mode(dict(mode='certificate'))
+        stopped = control('connection','logout',connection)['data']
+        assert stopped['authentication'] == 'stopped' and not stopped['admitted'], stopped
+        selected(reserve)
         control('connection','restart',connection)
         await_auth('authenticated')
         selected(connection)
-        print('A slow Forti gateway logout leaves the other company admitted',flush=True)
+        print('A rejected automatic login requires operator action and logout keeps the connection paused', flush=True)
+
         set_mode(dict(mode='certificate',drop_data=True))
         selected(reserve)
         assert control('connection','show',connection)['data']['authentication']=='authenticated','the test must break resource access while keeping the native session up'

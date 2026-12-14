@@ -1,5 +1,6 @@
 #[path = "forti_runtime.rs"]
 mod forti;
+mod forti_recovery;
 #[path = "netbird_runtime.rs"]
 mod netbird;
 #[cfg(test)]
@@ -117,6 +118,7 @@ struct Instance {
     auth: Authentication,
     client: Option<Child>,
     forti: Option<forti::Session>,
+    forti_recovery: Option<crate::native::FortiRecovery>,
     netbird: Option<netbird::Session>,
     proxy: Option<Child>,
     listener: Option<UnixListener>,
@@ -134,6 +136,7 @@ impl Instance {
             auth,
             client: None,
             forti: None,
+            forti_recovery: None,
             netbird: None,
             proxy: None,
             listener: None,
@@ -1441,7 +1444,7 @@ impl Runtime {
         } else {
             match self
                 .create_network(&mut record)
-                .and_then(|()| self.start(record.clone(), true))
+                .and_then(|()| self.restore_instance(&record))
             {
                 Ok(instance) => return Ok(instance),
                 Err(_) => {
@@ -1711,6 +1714,7 @@ impl Runtime {
                     fs::remove_file(auth)?;
                 }
             }
+            self.clear_forti_recovery_file(record)?;
             fs::remove_file(self.record_path(&record.prepared.generation))?;
             File::open(&self.root)?.sync_all()?;
         } else {
@@ -1732,8 +1736,9 @@ impl Runtime {
             expires_at: instance.auth.expires_at,
             remembered: instance.auth.remembered,
             netbird_routes_revision: instance.netbird.as_ref().and_then(|s| s.observed_revision),
+            forti_recovery: instance.forti_recovery.clone(),
         };
-        let mut response = json!(observation);
+        let mut response = observation.report();
         if let Some(revision) = observation.netbird_routes_revision {
             response["netbird_routes_revision"] = json!(revision);
         }
@@ -1757,8 +1762,13 @@ impl Runtime {
         for key in keys {
             let mut instance = self.instances.remove(&key).unwrap();
             let result = self.poll_instance(&mut instance);
-            if result.is_err() {
-                instance.auth.fail("native_runtime_failed");
+            if let Err(error) = result {
+                let reason = if instance.record.profile["protocol"] == "forti" {
+                    forti_recovery::failure_reason(&instance.auth, &error)
+                } else {
+                    "native_runtime_failed"
+                };
+                instance.auth.fail(reason);
                 instance.dns = None;
                 instance.admitted_session = None;
                 let forti = instance.forti.is_some();
@@ -1771,6 +1781,7 @@ impl Runtime {
                 instance.management = None;
                 instance.netbird = None;
             }
+            self.observe_forti_recovery(&mut instance);
             self.instances.insert(key, instance);
         }
     }
@@ -1831,7 +1842,12 @@ impl Runtime {
             }
             stop(&mut i.client);
             if !matches!(i.auth.state.as_str(), "failed" | "expired") {
-                i.auth.fail("native_client_exited");
+                let reason = if forti && i.auth.state == "authenticated" {
+                    "native_tunnel_down"
+                } else {
+                    "native_client_exited"
+                };
+                i.auth.fail(reason);
             }
             i.dns = None;
             i.admitted_session = None;
@@ -1857,7 +1873,7 @@ impl Runtime {
                 driver.stopped();
                 i.dns = None;
                 if i.auth.state == "authenticated" {
-                    i.auth.fail("native_client_exited");
+                    i.auth.fail("native_tunnel_down");
                 }
             }
             if i.client.is_some() && i.auth.state == "authenticated" {
@@ -1966,6 +1982,7 @@ impl Runtime {
             }
             "login" => &["generation", "credentials", "remember"],
             "admit" => &["generation", "session", "admitted"],
+            "recover-forti" | "confirm-forti-recovery" => &["generation", "session"],
             _ => return Err(invalid("unsupported native command")),
         };
         if request.as_object().is_none_or(|m| {
@@ -2070,6 +2087,7 @@ impl Runtime {
                             credentials,
                             remember,
                         )?;
+                        self.clear_forti_recovery(&mut i)?;
                     } else {
                         let was_remembered = i.auth.remembered;
                         let commands = i.auth.submit(credentials, remember)?;
@@ -2142,9 +2160,20 @@ impl Runtime {
                     i.auth.fail("native_cleanup_required");
                     return Err(error);
                 }
+                self.observe_forti_recovery(&mut i);
+                Ok(Self::observation(&i))
+            }
+            "recover-forti" => self.recover_forti(&mut i, &request["session"]),
+            "confirm-forti-recovery" => {
+                if request["session"].as_str() == Some(&i.auth.session)
+                    && i.auth.state == "authenticated"
+                {
+                    self.clear_forti_recovery(&mut i)?;
+                }
                 Ok(Self::observation(&i))
             }
             "restart" => {
+                self.clear_forti_recovery(&mut i)?;
                 if i.auth.reason == "native_cleanup_required" {
                     self.cleanup(&mut i.record, false)?;
                 }

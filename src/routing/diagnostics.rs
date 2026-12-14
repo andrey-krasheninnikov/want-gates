@@ -59,7 +59,11 @@ pub(super) fn event_outcome(result: &io::Result<Value>) -> &'static str {
 }
 
 pub(super) fn health_problem(error: &str) -> &'static str {
-    if error.contains("drift") {
+    if error == crate::panel::READ_UNAVAILABLE {
+        crate::panel::READ_UNAVAILABLE
+    } else if error == "running panel verification failed during healthcheck recovery" {
+        "panel_runtime_unverified"
+    } else if error.contains("drift") {
         "panel_drift"
     } else if error.contains("identity changed") {
         "panel_identity_changed"
@@ -290,12 +294,29 @@ impl Service {
         };
         let desired = destination.report(config, &initial_matrix(config), capability, None);
         let last_observed = working.as_ref().map(|working| {
-            destination.report(
+            let mut observed = destination.report(
                 &working.effective_config(),
                 &working.matrix,
                 capability,
                 Some(working),
-            )
+            );
+            if let Some(candidates) = observed["candidates"].as_array_mut()
+                && candidates
+                    .iter()
+                    .any(|candidate| candidate["protocol"] == "forti")
+                && let Ok(native) = crate::native::observe(&self.native, &working.native)
+            {
+                for candidate in candidates {
+                    if let Some(recovery) = candidate["id"]
+                        .as_str()
+                        .and_then(|id| native.get(id))
+                        .and_then(|o| o.forti_recovery.as_ref())
+                    {
+                        candidate["forti_recovery"] = json!(recovery);
+                    }
+                }
+            }
+            observed
         });
         let connection = last_observed
             .as_ref()
@@ -311,6 +332,8 @@ impl Service {
             "desired_revision":config.revision,"runtime":runtime,
             "observed_revision":working.as_ref().map(|w|w.config.revision),
             "observed_at":status["observed_at"],"desired":desired,"last_observed":last_observed,
+            "health_error":working.as_ref().and_then(|w|w.health_error.as_deref()).map(health_problem),
+            "panel_retry_in_seconds":self.panel_retry_in_seconds(),
             "probe":{"state":"not_requested"}
         });
         if !probe {
