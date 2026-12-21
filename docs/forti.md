@@ -10,7 +10,7 @@ resolver writes are disabled; Want Gates installs the private PPP route.
 
 Install the control service and optional helper using [OpenVPN operation](openvpn.md).
 Forti requires Linux with systemd, IPv4 forwarding already enabled, `/dev/ppp`,
-pppd 2.4.9, openfortivpn 1.21.x through 1.24.x, the Xray version for the
+pppd 2.4.9 or 2.5.2, openfortivpn 1.21.x through 1.24.x, the Xray version for the
 [supported panel pair](routing.md), iproute2, nftables
 and the common native helper tools. Executables and their parents must be
 controlled by root. OpenVPN itself is required only for OpenVPN connections.
@@ -188,7 +188,13 @@ sudo python3 tests/forti_smoke.py target/release/wgates /path/to/x-ui
 sudo python3 tests/forti_smoke.py target/release/wgates /path/to/x-ui --legacy-client
 ```
 
-The stand runs real openfortivpn and pppd 2.4.9 against a controlled TLS/PPP
+On Ubuntu 26.04, run the same checks with the packaged clients:
+
+```sh
+sudo WGATES_TEST_FORTI_BIN=/usr/bin/openfortivpn python3 tests/forti_smoke.py target/release/wgates /path/to/x-ui --scoped-recovery
+```
+
+The stand runs real openfortivpn and pppd against a controlled TLS/PPP
 peer. It tests authentication, company DNS, overlapping networks, VLESS TCP/UDP,
 resource failures and same-group fallback. Native SAML uses a real SSH forward.
 The fixture owns and removes its namespaces, services and synthetic credentials.

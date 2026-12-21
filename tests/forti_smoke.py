@@ -18,7 +18,9 @@ def acceptance(context, legacy=False, scoped=False):
     runtime, state = Path('/run') / f'{prefix}-native', Path('/var/lib') / f'{prefix}-native'
     unit = Path('/run/systemd/system') / f'{prefix}-native.service'
     repo = Path(__file__).resolve().parent.parent
-    native_binary = '/usr/bin/openfortivpn' if legacy else '/opt/forti-1.24.1/bin/openfortivpn'
+    native_binary = '/usr/bin/openfortivpn' if legacy else os.environ.get(
+        'WGATES_TEST_FORTI_BIN', '/opt/forti-1.24.1/bin/openfortivpn'
+    )
     alias = Path('/usr/local/bin') / f'{prefix}-forti-client'
     bootstrap = Path('/run') / f'{prefix}-forti-bootstrap-hosts'
     resolver = Path('/run') / f'{prefix}-forti-resolv'
@@ -616,7 +618,10 @@ def scoped_recovery(context, group, connection, set_mode):
 
     def admitted(status, current):
         health = status['health']
-        return not health['error'] and health['plan_id'] == plan and current['native_runtime']['admitted']
+        # Native admission precedes the final verified panel write.
+        return (not status['busy'] and not health['error'] and health['plan_id'] == plan
+                and health['groups'][0]['selected_connection'] == connection
+                and current['native_runtime']['admitted'])
 
     wait_for(admitted)
     first = visit('scoped-before-outage')

@@ -9,22 +9,22 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 case "$(uname -m)" in
     x86_64)
         platform=amd64
-        fixture_sha=0ddfa4702f595442e2962acd81addc768fdacaa4ff2672c971a0463dae744916
+        fixture_sha=1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2
         ;;
     aarch64)
         platform=arm64
-        fixture_sha=f50b4c30fd919d018f2f4c3d8db53a4ca027503d581328727770afb116a79d90
+        fixture_sha=0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c3
         ;;
     *) fail 'Supported architectures are x86_64 and aarch64' ;;
 esac
 
 export GOTOOLCHAIN=local
-[[ $(go env GOVERSION) == go1.27.3 ]] || fail 'Install Go 1.27.3'
+[[ $(go env GOVERSION) == go1.27.4 ]] || fail 'Install Go 1.27.4'
 [[ $(node --version) == v26.0.0 ]] || fail 'Install Node.js 26.0.0'
 command -v musl-gcc >/dev/null || fail 'Install musl-gcc'
 
-panel_version=3.11.0
-panel_commit=c621ba9014a6aa21fd7c9ecf45655e44e24ebf13
+panel_version=3.12.0
+panel_commit=0ed4e0355cf1fe94a396d60cb637745a2ded28ec
 panel_url=https://github.com/MHSanaei/3x-ui
 recipe=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 mkdir -p -- "$1"
@@ -45,8 +45,8 @@ mkdir -- "$scratch/source"
 git -C "$scratch/upstream" archive "$panel_commit" | tar -xf - -C "$scratch/source"
 (
     cd -- "$scratch/source"
-    git apply --unidiff-zero --check "$recipe/3x-ui-v3.11.0.patch"
-    git apply --unidiff-zero "$recipe/3x-ui-v3.11.0.patch"
+    git apply --unidiff-zero --check "$recipe/3x-ui-v$panel_version.patch"
+    git apply --unidiff-zero "$recipe/3x-ui-v$panel_version.patch"
 )
 cp -R -- "$recipe/overlay/." "$scratch/source/"
 

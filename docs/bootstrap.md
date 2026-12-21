@@ -1,7 +1,9 @@
 # Install Want Gates
 
 Bootstrap installs wgates on a Linux systemd gateway that already runs
-MHSanaei/3x-ui 3.11.0 with Xray 26.10.21. It expects the panel in x-ui.service
+MHSanaei/3x-ui 3.12.0 with Xray 26.11.9 or 3.11.0 with Xray 26.10.21.
+The 3.12.0 installer and panel must come from a build containing that update.
+The original v0.1.0 release targets 3.11.0. It expects the panel in x-ui.service
 and its executables under /usr/local/x-ui. Install or update the panel separately.
 The installer leaves the panel's service, database, routes and DNS in place.
 

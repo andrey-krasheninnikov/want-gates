@@ -13,6 +13,8 @@ def acceptance(stand):
     csrf = login(stand)
     token = request(stand, "/panel/csrf-token", headers=csrf)
     assert token["status"] == 200 and token["data"]["success"]
+    if token["cookie"]:
+        csrf["Cookie"] = token["cookie"]
     headers = {
         **csrf, "X-CSRF-Token": token["data"]["obj"], "Content-Type": "application/json",
     }

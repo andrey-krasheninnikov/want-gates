@@ -771,7 +771,7 @@ impl Runtime {
                     .iter()
                     .any(|(_, xray)| xray == version)
             })
-            .ok_or_else(|| invalid("native runtime requires Xray 26.10.21 or 26.9.9"))?;
+            .ok_or_else(|| invalid("native runtime requires Xray 26.11.9, 26.10.21 or 26.9.9"))?;
         if fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() != "1" {
             return Err(invalid(
                 "IPv4 forwarding disabled; enable net.ipv4.ip_forward manually after checking host routing",
