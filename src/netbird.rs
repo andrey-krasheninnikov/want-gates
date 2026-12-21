@@ -10,6 +10,7 @@ use url::{Host, Url};
 pub enum Mode {
     Private,
     Exit,
+    Combined,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,8 +99,8 @@ impl Profile {
             (Mode::Private, Some(_)) => {
                 return Err(invalid("omit exit_network_id in NetBird private mode"));
             }
-            (Mode::Exit, Some(id)) if network_id(id) => {}
-            (Mode::Exit, _) => {
+            (Mode::Exit | Mode::Combined, Some(id)) if network_id(id) => {}
+            (Mode::Exit | Mode::Combined, _) => {
                 return Err(invalid(
                     "NetBird exit mode requires exactly one valid exit network ID",
                 ));

@@ -35,6 +35,15 @@ for private-mode peers. NetBird can install newly advertised private routes
 before Want Gates reads the updated network list.
 [NetBird exit node configuration](https://docs.netbird.io/use-cases/remote-access/exit-nodes)
 
+Use `"mode": "combined"` with `exit_network_id` for a peer that needs both
+private IP routes and one named exit. Assign only the intended private networks
+to that peer. Leave Auto Apply off for every exit and use distinct network IDs.
+The adapter retries a missing network map with the bridge closed. It checks
+selection and the network revision before admitting traffic. Domain resources
+stay deselected. A gateway without IPv6 forwarding pins only IPv4 control
+addresses and rejects endpoints that have none. This does not change host
+forwarding or the default route.
+
 Use IP/CIDR resources for protected private-mode destinations. Want Gates
 deselects advertised domain resources. Use an explicit `--dns` resolver and
 health targets reachable through the selected routes. For traffic that must
@@ -63,6 +72,34 @@ target and required capability probes pass. Each connection gets its own
 tunnel and resolver. Private mode suppresses the
 tunnel default route for the bridge. The gateway routes unmatched traffic
 directly and blocks protected traffic when the group has no eligible connection.
+
+## Stage a scoped group alongside Forti
+
+Keep the existing ingress tags and Forti groups. Use a separate NetBird
+group with an explicit IPv4 resolver per connection and no hosts file.
+Use an HTTP or HTTPS healthcheck on a matching name, require TCP/IPv4,
+and supply a UDP probe if serving UDP. The scoped bridge resolves names
+inside its namespace. Configure clients to send names through VLESS.
+Client-side DNS outside the tunnel and bare IP requests follow their own policy.
+
+For example, with `g1` already serving Forti and `g2` configured for NetBird,
+save this scope in a private file.
+
+```json
+{"ingress_tags":["work"],"group_ids":["g1","g2"],"staged_group_ids":["g2"]}
+```
+
+1. Run `wgates routing scope --file scope.json`, preview the changes and apply.
+   Staging prepares the connection and diagnostic routes. The existing ingress
+   policy still handles those names. Panel updates can interrupt sessions.
+2. Authenticate the new peer. Check the selected connection and resource
+   health. Verify private and exit paths through the diagnostic listener.
+3. Remove `g2` from `staged_group_ids` only. Preview and apply again. An
+   unchanged profile and DNS mapping reuse the enrolled generation. Check
+   the actual ingress before retiring old panel rules.
+4. To roll back, restore the previous panel rules first, then the original
+   scope through preview and apply. Keep a private offline backup of the
+   original state for binary downgrades. Staging an active group is rejected.
 
 ## Authenticate and recover
 

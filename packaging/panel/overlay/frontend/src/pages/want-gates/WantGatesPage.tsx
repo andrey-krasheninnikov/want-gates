@@ -162,6 +162,7 @@ export function WantGatesStatus({ state }: { state: WantGatesSnapshot }) {
             scroll={{ x: 400 }}
             columns={[
               { title: 'Destination', dataIndex: 'destination' },
+              { title: 'Port', render: (_, rule) => rule.port ?? 'All' },
               {
                 title: 'Company group',
                 render: (_, row) => groupNames.get(row.group_id) ?? row.group_id,

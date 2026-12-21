@@ -243,8 +243,9 @@ def acceptance(context, client, server, geodata):
             and peer['name'].startswith(f'wgates-{connection}-')
         ), None))
         mode = next(mode for mode, identifier in company.connections.items() if identifier == connection)
-        company.api(f'/groups/{company.route_groups[mode]}',
-                    dict(name=f'Want Gates {mode}', peers=[peer['id']]), method='PUT')
+        for group_mode in (('private', 'exit') if mode == 'combined' else (mode,)):
+            company.api(f'/groups/{company.route_groups[group_mode]}',
+                        dict(name=f'Want Gates {group_mode}', peers=[peer['id']]), method='PUT')
         try:
             fixture.wait_for(f'{company.name} NetBird login', status,
                              lambda v: v['authentication'] == 'authenticated')
@@ -437,6 +438,52 @@ def acceptance(context, client, server, geodata):
         for path, marker in legacy_profiles.items():
             assert path.read_bytes() == marker, f'Host configuration changed: {path}'
         print('Service restart, all-down isolation, independent re-enrollment and host routes passed', flush=True)
+
+        # Enroll against the real map while the old ingress policy still owns the destination.
+        a.group = data('group', 'create', '--name', 'Staged network')['id']
+        profile = dict(management_url=a.url, mode='combined', exit_network_id='exit',
+                       control_endpoints=[dict(host=a.ip, port=18443, transport='udp')])
+        combined = data('connection', 'import', '--group', a.group, '--name', 'Combined',
+                        '--protocol', 'netbird', '--file', '-', '--dns', f'udp://{fixture.PRIVATE[0]}:15353',
+                        '--capabilities', 'tcp_ipv4,udp_ipv4', payload=profile)['id']
+        a.connections['combined'] = combined
+        host = fixture.host('exit', 4, a.name)
+        private = fixture.host('private', 4, a.name)
+        data('rule', 'create', '--group', a.group, '--destination', 'full:' + host, '--port', '18080')
+        data('rule', 'create', '--group', a.group, '--destination', 'full:' + private)
+        data('group', 'update', a.group, '--primary', combined, '--healthcheck-file', '-', payload=dict(
+            target=f'http://{private}:18080/health', interval_seconds=2, timeout_seconds=2,
+            required_capabilities=['tcp_ipv4'], failure_threshold=2, recovery_threshold=2))
+        rows = context['api']('inbounds/list')
+        ingress, = [row['tag'] for row in rows if row['enable'] and row['protocol'] == 'vless']
+        scope = dict(ingress_tags=[ingress], group_ids=[a.group])
+        data('routing', 'scope', '--file', '-', payload=dict(scope, staged_group_ids=[a.group]))
+        apply()
+        enrollment(a, combined)
+        selected(a, combined)
+        generation = inventory()[combined]['prepared']['generation']
+
+        def decision(port):
+            return data('routing', 'diagnose', host, '--port', str(port),
+                        '--capability', 'tcp_ipv4')['last_observed']['decision']
+
+        assert decision(18080) == 'unmatched'
+        data('routing', 'scope', '--file', '-', payload=scope)
+        apply()
+        selected(a, combined)
+        assert inventory()[combined]['prepared']['generation'] == generation
+        assert decision(443) == 'unmatched' and decision(18080) == 'group'
+        for target in (private, host):
+            marker = secrets.token_hex(12)
+            packet(tcp(target, marker), marker, a)
+        data('connection', 'logout', combined)
+        selected(a, None)
+        marker = secrets.token_hex(12)
+        packet(tcp(host, marker), marker)
+        assert decision(18080) == 'blocked' and decision(443) == 'unmatched'
+        direct_path()
+        assert management() == default_route
+        print('Staged enrollment, combined routes, port scope and isolation passed', flush=True)
 
 
 def main():

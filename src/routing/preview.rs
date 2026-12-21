@@ -56,7 +56,10 @@ pub(super) fn summary(plan: &Plan, working: Option<&Working>) -> Value {
         |rule| (&rule.id, rule.revision),
         |rule| {
             vec![
-                rule.destination.clone(),
+                rule.port.map_or_else(
+                    || rule.destination.clone(),
+                    |p| format!("{}:{p}", rule.destination),
+                ),
                 format!("Company group {}", rule.group_id),
             ]
         },
@@ -163,6 +166,7 @@ pub(super) fn summary(plan: &Plan, working: Option<&Working>) -> Value {
         "desired_revision": after.revision,
         "ingress": plan.ingress,
         "rules": after.rules,
+        "staged_group_ids": after.scope.as_ref().map(|s|&s.staged_group_ids).cloned().unwrap_or_default(),
         "eligibility": eligibility(after),
         "changes": changeset,
         "base_revision": before.map(|config| config.revision),

@@ -62,10 +62,7 @@ struct Record {
 impl Record {
     fn validate(&self) -> io::Result<()> {
         if let Some(names) = &self.names {
-            names.validate()?;
-            if self.profile["protocol"] != "forti" {
-                return Err(invalid("native names require Forti"));
-            }
+            names.validate_source(&self.profile)?;
         }
         let p = &self.prepared;
         let address = match p.address {
@@ -830,10 +827,7 @@ impl Runtime {
         }
         let digest = crate::routing::digest(value)?;
         if let Some(names) = &names {
-            names.validate()?;
-            if value["protocol"] != "forti" {
-                return Err(invalid("native names require Forti"));
-            }
+            names.validate_source(value)?;
         }
         let names_digest = names.as_ref().map(crate::routing::digest).transpose()?;
         if let Some(instance) = self.instances.get(generation) {

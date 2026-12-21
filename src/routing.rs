@@ -403,6 +403,16 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
             ));
         }
     }
+    if let Some(previous) = working
+        && previous.config.rules.iter().any(|rule| {
+            !crate::scope::staged(&previous.config, &rule.group_id)
+                && crate::scope::staged(&input.config, &rule.group_id)
+        })
+    {
+        return Err(invalid(
+            "an active group cannot be staged; prepare a new group",
+        ));
+    }
     crate::scope::validate_routing(&input.config)?;
     crate::domain::validate(input, base)?;
     for group in &input.config.groups {
@@ -426,7 +436,11 @@ fn initial_matrix(config: &Config) -> Matrix {
                             None => "primary_missing",
                             Some(connection) => crate::capability::connection_limit(connection, c)
                                 .unwrap_or_else(|| {
-                                    if probe_configured(g, c) {
+                                    if probe_configured(g, c)
+                                        || (config.scope.is_some()
+                                            && *c == "tcp_ipv4"
+                                            && g.healthcheck.is_some())
+                                    {
                                         "candidate"
                                     } else {
                                         "probe_missing"
@@ -571,6 +585,10 @@ fn blocking_prefix(template: &Value, rules: &[Value]) -> usize {
 fn scoped_domains(input: &Input, tags: &[String], matrix: &Matrix) -> Vec<Value> {
     let mut routes = Vec::new();
     for (domain, rule) in crate::domain::rules(&input.config) {
+        if crate::scope::staged(&input.config, &rule.group_id) {
+            continue;
+        }
+        let first = routes.len();
         let group = input
             .config
             .groups
@@ -592,6 +610,11 @@ fn scoped_domains(input: &Input, tags: &[String], matrix: &Matrix) -> Vec<Value>
             json!({"type":"field","ruleTag":format!("wgates-{}-block",rule.id),
             "inboundTag":tags,"domain":[domain.pattern()],"outboundTag":"wgates-block"}),
         );
+        if let Some(port) = rule.port {
+            for route in &mut routes[first..] {
+                route["port"] = json!(port.to_string());
+            }
+        }
     }
     routes
 }
@@ -602,31 +625,49 @@ fn verify_scoped_routes(
     matrix: &Matrix,
     tags: &[String],
 ) -> io::Result<()> {
-    for (domain, _) in crate::domain::rules(config) {
+    for (domain, destination) in crate::domain::rules(config) {
+        if crate::scope::staged(config, &destination.group_id) {
+            continue;
+        }
         let mut names = vec![domain.name.clone()];
         if !domain.exact {
             names.push(format!("wgates-check.{}", domain.name));
         }
+        let port = destination.port.map_or(443, |p| p.get());
+        let other_port = destination.port.map(|_| if port == 443 { 80 } else { 443 });
         for name in names {
-            let rule = crate::domain::winner(config, &name).unwrap();
-            let group = config
-                .groups
-                .iter()
-                .find(|group| group.id == rule.group_id)
-                .unwrap();
-            for protocol in ["tcp", "udp"] {
-                let expected = group
-                    .primary
-                    .as_ref()
-                    .filter(|_| allowed(matrix, &group.id, &format!("{protocol}_ipv4")))
-                    .map(|id| format!("wgates-out-{id}"))
-                    .unwrap_or_else(|| "wgates-block".to_owned());
-                for tag in tags {
-                    if client.route_context(tag, "", Some(&name), None, protocol, 443)? != expected
-                    {
-                        return Err(io::Error::other(
-                            "running scoped domain selects an unexpected outbound",
-                        ));
+            for test_port in std::iter::once(port).chain(other_port) {
+                let rule = crate::domain::active_rule(config, &name, Some(test_port));
+                for protocol in ["tcp", "udp"] {
+                    let expected = rule.map(|rule| {
+                        config
+                            .groups
+                            .iter()
+                            .find(|g| g.id == rule.group_id)
+                            .and_then(|g| g.primary.as_ref())
+                            .filter(|_| {
+                                allowed(matrix, &rule.group_id, &format!("{protocol}_ipv4"))
+                            })
+                            .map(|id| format!("wgates-out-{id}"))
+                            .unwrap_or_else(|| "wgates-block".to_owned())
+                    });
+                    for tag in tags {
+                        let observed = client.route_context(
+                            tag,
+                            "",
+                            Some(&name),
+                            None,
+                            protocol,
+                            test_port,
+                        )?;
+                        if expected.as_ref().map_or_else(
+                            || observed.starts_with("wgates-"),
+                            |wanted| wanted != &observed,
+                        ) {
+                            return Err(io::Error::other(
+                                "running scoped domain selects an unexpected outbound",
+                            ));
+                        }
                     }
                 }
             }
@@ -901,7 +942,7 @@ impl Service {
             "panel.preflight" => &[],
             "routing.preview" | "routing.status" => &["summary"],
             "routing.apply" | "routing.recover" => &["plan_id"],
-            "routing.diagnose" => &["destination", "capability", "probe"],
+            "routing.diagnose" => &["destination", "capability", "probe", "port"],
             "routing.logs" => &["limit"],
             "connection.verify" => &["id"],
             "connection.login" => &["id", "expected_revision", "credentials", "remember"],
@@ -1369,7 +1410,8 @@ fn execute(
         }
         return Ok(
             json!({"plan_id":plan.id,"desired_revision":plan.input.config.revision,"ingress":plan.ingress,"rules":plan.input.config.rules,
-            "dns":crate::domain::describe(&plan.input.config),"panel_dns_rules":plan.candidate.template["routing"]["rules"].as_array().map(|a|a.iter().filter(|v|v["ruleTag"]=="xui-dns-allow").collect::<Vec<_>>()),"capabilities":"conditional_on_runtime_probes","prepared_connections":plan.input.config.connections.iter().map(|c|&c.id).collect::<Vec<_>>(),"eligibility":eligibility(&plan.input.config),"automatic_groups":plan.input.config.groups.iter().filter(|g|g.healthcheck.is_some()).map(|g|json!({"group_id":g.id,"primary":g.primary,"fallbacks":g.fallbacks,"healthcheck":g.healthcheck})).collect::<Vec<_>>(),"unmatched":"direct","unverified":"blocked","sessions_may_interrupt":true}),
+            "staged_group_ids":plan.input.config.scope.as_ref().map(|s|&s.staged_group_ids).cloned().unwrap_or_default(),
+            "dns":crate::domain::describe(&plan.input.config),"panel_dns_rules":plan.candidate.template["routing"]["rules"].as_array().map(|a|a.iter().filter(|v|v["ruleTag"]=="xui-dns-allow").collect::<Vec<_>>()),"capabilities":"conditional_on_runtime_probes","prepared_connections":plan.input.config.connections.iter().map(|c|&c.id).collect::<Vec<_>>(),"eligibility":eligibility(&plan.input.config),"automatic_groups":plan.input.config.groups.iter().filter(|g|g.healthcheck.is_some()).map(|g|json!({"group_id":g.id,"primary":g.primary,"fallbacks":g.fallbacks,"healthcheck":g.healthcheck})).collect::<Vec<_>>(),"unmatched":if plan.input.config.scope.is_some(){"panel"}else{"direct"},"unverified":"blocked","sessions_may_interrupt":true}),
         );
     }
     if command == "routing.recover" {
@@ -2989,6 +3031,56 @@ fn health_cycle(
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+
+    #[test]
+    fn staged_netbird_preserves_forti_and_promotes_only_one_port() {
+        let mut config: crate::store::Config = serde_json::from_value(json!({
+            "schema_version":2,"revision":9,
+            "connections":[
+                {"id":"c3","name":"office","group_id":"g1","protocol":"forti","revision":3,"profile_ref":"fixture"},
+                {"id":"c4","name":"remote","group_id":"g2","protocol":"netbird","revision":4,"profile_ref":"fixture","dns":"tcp://10.2.0.1:53"}
+            ],
+            "groups":[
+                {"id":"g1","name":"Office","revision":5,"primary":"c3","hosts":{"app.example":"10.2.3.4"},"healthcheck":{"target":"https://app.example","required_capabilities":["tcp_ipv4"]}},
+                {"id":"g2","name":"Remote","revision":6,"primary":"c4","healthcheck":{"target":"https://remote.test","required_capabilities":["tcp_ipv4"]}}
+            ],
+            "rules":[
+                {"id":"r7","destination":"app.example","group_id":"g1","revision":7},
+                {"id":"r8","destination":"remote.test","group_id":"g2","revision":8}
+            ],
+            "scope":{"ingress_tags":["work"],"group_ids":["g1","g2"]}
+        })).unwrap();
+        crate::scope::validate_routing(&config).unwrap();
+        let mut fixture = json!(config);
+        fixture["scope"]["staged_group_ids"] = json!(["g2"]);
+        fixture["rules"].as_array_mut().unwrap().push(json!({"id":"r9","destination":"full:db.example","group_id":"g2","revision":9,"port":14444}));
+        config = serde_json::from_value(fixture.clone()).unwrap();
+        crate::scope::validate_routing(&config).unwrap();
+        let tags = vec!["work".to_owned()];
+        let mut input = Input {
+            config,
+            profiles: BTreeMap::new(),
+            native: Default::default(),
+        };
+        let matrix = BTreeMap::from([(
+            "g2".into(),
+            BTreeMap::from([("tcp_ipv4".into(), "verified".into())]),
+        )]);
+        let staged = scoped_domains(&input, &tags, &matrix);
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0]["ruleTag"], "wgates-r7-block");
+        fixture["scope"]["staged_group_ids"] = json!([]);
+        input.config = serde_json::from_value(fixture).unwrap();
+        let active = scoped_domains(&input, &tags, &matrix);
+        let db = active
+            .iter()
+            .filter(|r| r["domain"] == json!(["full:db.example"]))
+            .collect::<Vec<_>>();
+        assert_eq!(db.len(), 2);
+        assert_eq!(db[0]["outboundTag"], "wgates-out-c4");
+        assert_eq!(db[1]["outboundTag"], "wgates-block");
+        assert!(db.iter().all(|r| r["port"] == "14444"));
+    }
 
     #[test]
     fn scoped_render_preserves_panel_policy_and_blocks_unverified_names() {

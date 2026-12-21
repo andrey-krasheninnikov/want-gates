@@ -114,8 +114,9 @@ type wantGatesConnection struct {
 
 type wantGatesRule struct {
 	wantGatesObject
-	GroupID     string `json:"group_id"`
-	Destination string `json:"destination"`
+	GroupID     string  `json:"group_id"`
+	Destination string  `json:"destination"`
+	Port        *uint16 `json:"port,omitempty"`
 }
 
 type wantGatesSelected struct {

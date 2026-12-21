@@ -64,6 +64,8 @@ fn allowed_endpoints(profile: &Profile, hosts: &Hosts) -> io::Result<Vec<Endpoin
 }
 
 pub(super) fn resolve(profile: &Profile) -> io::Result<(Vec<Endpoint>, Hosts)> {
+    let ipv6 =
+        fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding").is_ok_and(|v| v.trim() == "1");
     let mut hosts = Hosts::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     for endpoint in profile.endpoints()? {
@@ -81,9 +83,22 @@ pub(super) fn resolve(profile: &Profile) -> io::Result<(Vec<Endpoint>, Hosts)> {
                 .into_iter()
                 .collect()
         };
-        hosts.insert(endpoint.host, ips);
+        let addresses = control_addresses(ips, ipv6)?;
+        hosts.insert(endpoint.host, addresses);
     }
     Ok((allowed_endpoints(profile, &hosts)?, hosts))
+}
+
+fn control_addresses(mut addresses: BTreeSet<IpAddr>, ipv6: bool) -> io::Result<BTreeSet<IpAddr>> {
+    if !ipv6 {
+        addresses.retain(IpAddr::is_ipv4);
+        if addresses.is_empty() {
+            return Err(invalid(
+                "NetBird control endpoint has no IPv4 address and IPv6 forwarding is unavailable",
+            ));
+        }
+    }
+    Ok(addresses)
 }
 
 pub(super) fn validate(record: &Record) -> io::Result<()> {
@@ -378,7 +393,11 @@ fn route_selection(profile: &Profile, response: &Value) -> io::Result<(Routes, b
     let mut target_found = profile.mode == Mode::Private;
     let mut desired = Routes::new();
     let mut selected = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for route in routes {
+        if !seen.insert(route.id.clone()) {
+            return Err(invalid("ambiguous NetBird network ID"));
+        }
         if !network_id(&route.id) {
             return Err(invalid("invalid NetBird network ID"));
         }
@@ -400,7 +419,7 @@ fn route_selection(profile: &Profile, response: &Value) -> io::Result<(Routes, b
         if is_exit && profile.exit_network_id.as_ref() == Some(&route.id) {
             target_found = true;
             desired.insert(route.id, prefixes);
-        } else if profile.mode == Mode::Private && !is_exit {
+        } else if profile.mode != Mode::Exit && !is_exit {
             desired.insert(route.id, prefixes);
         }
     }
@@ -969,6 +988,57 @@ mod tests {
                 }))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ipv4_control_does_not_require_host_ipv6() -> io::Result<()> {
+        let v4 = IpAddr::from([192, 0, 2, 1]);
+        let v6 = IpAddr::from([0x2001u16, 0xdb8, 0, 0, 0, 0, 0, 1]);
+        let dual = BTreeSet::from([v4, v6]);
+        assert_eq!(
+            control_addresses(dual.clone(), false)?,
+            BTreeSet::from([v4])
+        );
+        assert_eq!(control_addresses(dual.clone(), true)?, dual);
+        assert!(control_addresses(BTreeSet::from([v6]), false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn combined_routes_require_the_named_exit_and_keep_private_networks() -> io::Result<()> {
+        let profile = decoded_profile(&json!({"protocol":"netbird","settings":{
+            "management_url":"https://netbird.example","mode":"combined","exit_network_id":"Exit Node (office)"
+        }}))?;
+        let mut inventory = json!({"routes":[
+            {"ID":"lan","range":"10.0.0.0/8","selected":true},
+            {"ID":"other","range":"0.0.0.0/0","selected":true}
+        ]});
+        let mut session = session_fixture()?;
+        session.profile = profile;
+        let mut auth = new_auth()?;
+        session.receive(
+            &mut auth,
+            Operation::Networks {
+                revision: 1,
+                readback: false,
+            },
+            Reply::Data(inventory.clone()),
+        )?;
+        assert!(!session.routing_ready());
+        assert_eq!(auth.state, "unknown");
+        inventory["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"ID":"Exit Node (office)","range":"0.0.0.0/0, ::/0","selected":true}));
+        let (desired, confirmed) = route_selection(&session.profile, &inventory)?;
+        assert!(!confirmed);
+        assert_eq!(
+            desired.into_keys().collect::<Vec<_>>(),
+            ["Exit Node (office)", "lan"]
+        );
+        inventory["routes"][1]["selected"] = json!(false);
+        assert!(route_selection(&session.profile, &inventory)?.1);
         Ok(())
     }
 

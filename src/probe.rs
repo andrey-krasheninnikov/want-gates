@@ -280,16 +280,8 @@ fn dns_answer(answer: &[u8], query: &[u8], query_type: u16) -> io::Result<()> {
     Err(invalid("DNS answer has no record of the requested type"))
 }
 
-pub fn transport(
-    client: &Client,
-    connection: &crate::store::Connection,
-    group: &crate::store::Group,
-    proxy: &Proxy,
-    only_verified: Option<&std::collections::BTreeMap<String, String>>,
-) -> io::Result<std::collections::BTreeMap<String, String>> {
-    transport_at(client, connection, group, proxy, only_verified, None)
-}
 fn transport_at(
+    config: &Config,
     client: &Client,
     connection: &crate::store::Connection,
     group: &crate::store::Group,
@@ -314,7 +306,7 @@ fn transport_at(
             "not_rechecked".to_owned()
         } else {
             let result: Option<io::Result<()>> = match capability {
-                "tcp_ipv4" if !group.hosts.is_empty() => group.healthcheck.as_ref().map(|check| {
+                "tcp_ipv4" if config.scope.is_some() => group.healthcheck.as_ref().map(|check| {
                     (|| {
                         let url = url::Url::parse(&check.target)
                             .map_err(|_| invalid("invalid target"))?;
@@ -432,12 +424,14 @@ pub fn check(
         .filter(|g| config.rules.iter().any(|r| r.group_id == g.id))
     {
         let results = if let Some(connection) = crate::domain::connection(config, group) {
-            transport(
+            transport_at(
+                config,
                 client,
                 connection,
                 group,
                 proxy,
                 only_verified.and_then(|m| m.get(&group.id)),
+                None,
             )?
         } else {
             CAPABILITIES
@@ -543,7 +537,7 @@ fn connection_at(
         .iter()
         .find(|g| g.id == connection.group_id)
         .ok_or_else(|| invalid("connection group missing"))?;
-    let mut results = transport_at(client, connection, group, proxy, None, deadline)?;
+    let mut results = transport_at(config, client, connection, group, proxy, None, deadline)?;
     if config.scope.is_some() {
         return Ok(results);
     }

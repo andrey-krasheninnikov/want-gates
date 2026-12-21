@@ -69,7 +69,7 @@ const snapshot = z.object({
   }),
   groups: z.array(group),
   connections: z.array(connection),
-  rules: z.array(object.extend({ group_id: z.string(), destination: z.string() })),
+  rules: z.array(object.extend({ group_id: z.string(), destination: z.string(), port: z.number().int().min(1).max(65535).optional() })),
 });
 
 export type WantGatesSnapshot = z.infer<typeof snapshot>;

@@ -21,14 +21,33 @@ pub fn rules(config: &Config) -> Vec<(Domain, &Rule)> {
     rules.sort_by(|(a, ar), (b, br)| {
         b.specificity()
             .cmp(&a.specificity())
+            .then(br.port.cmp(&ar.port))
             .then(ar.destination.cmp(&br.destination))
     });
     rules
 }
 pub fn winner<'a>(config: &'a Config, name: &str) -> Option<&'a Rule> {
+    winner_at(config, name, None)
+}
+pub fn winner_at<'a>(config: &'a Config, name: &str, port: Option<u16>) -> Option<&'a Rule> {
+    matching_rule(config, name, port, false)
+}
+pub fn active_rule<'a>(config: &'a Config, name: &str, port: Option<u16>) -> Option<&'a Rule> {
+    matching_rule(config, name, port, true)
+}
+fn matching_rule<'a>(
+    config: &'a Config,
+    name: &str,
+    port: Option<u16>,
+    active_only: bool,
+) -> Option<&'a Rule> {
     rules(config)
         .into_iter()
-        .find(|(d, _)| d.matches(name))
+        .find(|(d, r)| {
+            d.matches(name)
+                && r.port.is_none_or(|p| Some(p.get()) == port)
+                && (!active_only || !crate::scope::staged(config, &r.group_id))
+        })
         .map(|(_, r)| r)
 }
 pub fn connection<'a>(config: &'a Config, group: &Group) -> Option<&'a Connection> {

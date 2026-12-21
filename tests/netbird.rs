@@ -68,10 +68,13 @@ fn netbird_profiles_are_private_and_verified_only_at_runtime() {
     profile["exit_network_id"] = json!("office-exit");
     std::fs::write(&path, profile.to_string()).unwrap();
     let exit = data(import(&service, "Exit"));
+    profile["mode"] = json!("combined");
+    std::fs::write(&path, profile.to_string()).unwrap();
+    let combined = data(import(&service, "Combined"));
     assert!(service.stop().success());
     service.start_again();
 
-    for connection in [private, exit] {
+    for connection in [private, exit, combined] {
         let id = connection["id"].as_str().unwrap();
         let shown = data(call(&service, &["connection", "show", id]));
         assert_eq!(shown["protocol"], "netbird");

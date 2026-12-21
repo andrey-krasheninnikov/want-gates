@@ -26,6 +26,7 @@ interface Values {
   name?: string;
   group_id?: string;
   destination?: string;
+  port?: number | null;
   primary?: string;
   fallbacks?: string[];
   probes?: string;
@@ -73,7 +74,7 @@ const adapterGuides = {
   },
   netbird: {
     path: 'netbird.md#configure-and-apply',
-    hint: 'Use JSON with an HTTPS management_url and mode private or exit. Exit mode requires exit_network_id.',
+    hint: 'Use JSON with an HTTPS management_url and mode private, exit or combined. Both exit modes require exit_network_id.',
   },
 };
 
@@ -137,6 +138,7 @@ export default function ConfigEditor({
     name: group?.name ?? connection?.name,
     group_id: rule?.group_id ?? connection?.group_id ?? snapshot.groups[0]?.id,
     destination: rule?.destination,
+    port: rule?.port,
     primary: group?.primary ?? undefined,
     fallbacks: group?.fallbacks,
     probes: group?.probes ? JSON.stringify(group.probes, null, 2) : '',
@@ -210,6 +212,7 @@ export default function ConfigEditor({
     await submit(rule ? 'rule.update' : 'rule.create', {
       ...revision,
       destination: values.destination,
+      port: values.port ?? null,
       group_id: values.group_id,
     });
   }
@@ -280,14 +283,19 @@ export default function ConfigEditor({
           </Form.Item>
         )}
         {kind === 'rule' && (
-          <Form.Item
-            label="Destination"
-            name="destination"
-            extra="Use an IP address, CIDR, example.org for a domain and its subdomains, or full:example.org for an exact match."
-            rules={[{ required: true, whitespace: true }]}
-          >
-            <Input autoComplete="off" />
-          </Form.Item>
+          <>
+            <Form.Item
+              label="Destination"
+              name="destination"
+              extra="Use an IP address, CIDR, example.org for a domain and its subdomains, or full:example.org for an exact match."
+              rules={[{ required: true, whitespace: true }]}
+            >
+              <Input autoComplete="off" />
+            </Form.Item>
+            <Form.Item label="Destination port" name="port" extra="Optional for scoped domain rules. Leave empty for all ports.">
+              <InputNumber min={1} max={65535} precision={0} placeholder="All ports" />
+            </Form.Item>
+          </>
         )}
         {kind === 'connection' && (
           <>

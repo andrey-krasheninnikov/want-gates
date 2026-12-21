@@ -12,6 +12,8 @@ pub type Hosts = BTreeMap<String, Ipv4Addr>;
 pub struct RoutingScope {
     pub ingress_tags: Vec<String>,
     pub group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_group_ids: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -23,11 +25,24 @@ pub struct Names {
 }
 
 impl Names {
+    #[cfg(target_os = "linux")]
+    pub fn validate_source(&self, profile: &serde_json::Value) -> io::Result<()> {
+        self.validate()?;
+        match profile["protocol"].as_str() {
+            Some("forti") if !self.hosts.is_empty() => Ok(()),
+            Some("netbird") if self.hosts.is_empty() && self.resolver.is_some() => Ok(()),
+            _ => Err(invalid("invalid native name source")),
+        }
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         validate_hosts(&self.hosts)?;
-        if self.hosts.is_empty() || self.destinations.is_empty() || self.destinations.len() > 512 {
+        if (self.hosts.is_empty() && self.resolver.is_none())
+            || self.destinations.is_empty()
+            || self.destinations.len() > 512
+        {
             return Err(invalid(
-                "native names require hosts and at most 512 domain rules",
+                "native names require hosts or a resolver and 1 to 512 domain rules",
             ));
         }
         let domains = self
@@ -47,7 +62,7 @@ impl Names {
         if let Some(resolver) = &self.resolver
             && !crate::policy::Resolver::parse(resolver)?.address.is_ipv4()
         {
-            return Err(invalid("scoped Forti DNS requires an IPv4 resolver"));
+            return Err(invalid("scoped DNS requires an IPv4 resolver"));
         }
         Ok(())
     }
@@ -112,6 +127,12 @@ pub fn validate_config(config: &Config) -> io::Result<()> {
     };
     if scope.ingress_tags.is_empty()
         || scope.group_ids.is_empty()
+        || scope
+            .staged_group_ids
+            .iter()
+            .any(|id| !scope.group_ids.contains(id))
+        || scope.staged_group_ids.iter().collect::<BTreeSet<_>>().len()
+            != scope.staged_group_ids.len()
         || scope.ingress_tags.len() > 32
         || scope.ingress_tags.iter().collect::<BTreeSet<_>>().len() != scope.ingress_tags.len()
         || scope.group_ids.iter().collect::<BTreeSet<_>>().len() != scope.group_ids.len()
@@ -128,6 +149,13 @@ pub fn validate_config(config: &Config) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub fn staged(config: &Config, id: &str) -> bool {
+    config
+        .scope
+        .as_ref()
+        .is_some_and(|s| s.staged_group_ids.iter().any(|g| g == id))
 }
 
 pub fn effective(config: &Config) -> Config {
@@ -165,6 +193,11 @@ pub fn names(config: &Config, connection: &crate::store::Connection) -> Option<N
 
 pub fn validate_routing(config: &Config) -> io::Result<()> {
     if config.scope.is_none() {
+        if config.rules.iter().any(|r| r.port.is_some()) {
+            return Err(invalid(
+                "destination ports require an explicit routing scope",
+            ));
+        }
         if config.groups.iter().any(|group| !group.hosts.is_empty()) {
             return Err(invalid("group hosts require an explicit routing scope"));
         }
@@ -174,41 +207,54 @@ pub fn validate_routing(config: &Config) -> io::Result<()> {
         .rules
         .iter()
         .any(|rule| Domain::parse(&rule.destination).is_err())
-        || config
-            .groups
-            .iter()
-            .any(|group| group.hosts.is_empty() || group.primary.is_none())
+        || config.groups.iter().any(|group| group.primary.is_none())
         || config
             .connections
             .iter()
-            .any(|connection| connection.protocol != "forti")
+            .any(|connection| !matches!(connection.protocol.as_str(), "forti" | "netbird"))
     {
         return Err(invalid(
-            "scoped routing requires Forti groups with a primary, hosts and domain rules",
+            "scoped routing requires Forti or NetBird groups with a primary and domain rules",
         ));
     }
     for group in &config.groups {
+        let primary = crate::domain::connection(config, group)
+            .ok_or_else(|| invalid("missing scoped primary"))?;
+        let forti = primary.protocol == "forti";
+        if (forti && group.hosts.is_empty())
+            || (!forti && !group.hosts.is_empty())
+            || config
+                .connections
+                .iter()
+                .filter(|c| c.group_id == group.id)
+                .any(|c| c.protocol != primary.protocol || (!forti && c.dns.is_none()))
+        {
+            return Err(invalid(
+                "each scoped group requires Forti with hosts or NetBird with explicit DNS and no hosts",
+            ));
+        }
         let check = group
             .healthcheck
             .as_ref()
-            .ok_or_else(|| invalid("scoped Forti requires an HTTP healthcheck"))?;
+            .ok_or_else(|| invalid("scoped routing requires an HTTP healthcheck"))?;
         let url = url::Url::parse(&check.target)
-            .map_err(|_| invalid("invalid scoped Forti healthcheck target"))?;
+            .map_err(|_| invalid("invalid scoped healthcheck target"))?;
         let host = url
             .host_str()
-            .ok_or_else(|| invalid("missing scoped Forti healthcheck host"))?;
+            .ok_or_else(|| invalid("missing scoped healthcheck host"))?;
         if !matches!(url.scheme(), "http" | "https")
             || !check
                 .required_capabilities
                 .iter()
                 .any(|capability| capability == "tcp_ipv4")
-            || crate::domain::winner(config, host).is_none_or(|rule| rule.group_id != group.id)
+            || crate::domain::winner_at(config, host, url.port_or_known_default())
+                .is_none_or(|rule| rule.group_id != group.id)
             || group.hosts.keys().any(|name| {
                 crate::domain::winner(config, name).is_none_or(|rule| rule.group_id != group.id)
             })
         {
             return Err(invalid(
-                "scoped Forti healthcheck and hosts must select the group and require TCP/IPv4",
+                "scoped healthcheck and hosts must select the group and require TCP/IPv4",
             ));
         }
     }

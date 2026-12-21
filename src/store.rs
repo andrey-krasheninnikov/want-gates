@@ -217,7 +217,8 @@ impl Store {
                 || rule.revision == 0
                 || rule.revision > config.revision
                 || !ids.insert(&rule.id)
-                || !destinations.insert(&rule.destination)
+                || !destinations.insert((&rule.destination, rule.port))
+                || (rule.port.is_some() && crate::policy::Domain::parse(&rule.destination).is_err())
                 || !config.groups.iter().any(|g| g.id == rule.group_id)
                 || destination(&rule.destination)? != rule.destination
             {
@@ -298,10 +299,10 @@ impl Store {
                 "healthcheck",
                 "hosts",
             ],
-            "rule.create" => &["group_id", "destination"],
+            "rule.create" => &["group_id", "destination", "port"],
             "rule.list" => &["group_id", "offset", "list_revision", "page_size"],
             "rule.show" => &["id"],
-            "rule.update" => &["id", "expected_revision", "group_id", "destination"],
+            "rule.update" => &["id", "expected_revision", "group_id", "destination", "port"],
             "rule.delete" => &["id", "expected_revision"],
             "group.delete" | "connection.delete" => &["id", "expected_revision"],
             "connection.list" => &[
@@ -542,6 +543,7 @@ impl Store {
                         id: format!("r{revision}"),
                         group_id: String::new(),
                         destination: String::new(),
+                        port: None,
                         revision,
                     });
                     if let Some(value) = request.get("group_id") {
@@ -550,16 +552,23 @@ impl Store {
                     if let Some(value) = request.get("destination") {
                         rule.destination = destination(text(value)?)?;
                     }
+                    if let Some(value) = request.get("port") {
+                        rule.port = serde_json::from_value(value.clone())
+                            .map_err(|_| invalid("invalid destination port"))?;
+                    }
+                    if rule.port.is_some()
+                        && crate::policy::Domain::parse(&rule.destination).is_err()
+                    {
+                        return Err(invalid("destination port requires a domain rule"));
+                    }
                     if rule.destination.is_empty()
                         || !config.groups.iter().any(|g| g.id == rule.group_id)
                     {
                         return Err(invalid("rule requires a valid group and destination"));
                     }
-                    if let Some(other) = config
-                        .rules
-                        .iter()
-                        .find(|r| r.id != rule.id && r.destination == rule.destination)
-                    {
+                    if let Some(other) = config.rules.iter().find(|r| {
+                        r.id != rule.id && r.destination == rule.destination && r.port == rule.port
+                    }) {
                         let group = |id: &str| config.groups.iter().find(|g| g.id == id).unwrap();
                         let a = group(&other.group_id);
                         let b = group(&rule.group_id);
@@ -569,11 +578,11 @@ impl Store {
                         )));
                     }
                     if command == "rule.update"
-                        && ["group_id", "destination"]
+                        && ["group_id", "destination", "port"]
                             .iter()
                             .all(|k| request.get(k).is_none())
                     {
-                        return Err(invalid("update requires group or destination"));
+                        return Err(invalid("update requires group, destination or port"));
                     }
                     rule.revision = revision;
                     if let Some(index) = index {

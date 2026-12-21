@@ -35,8 +35,8 @@ var wantGatesOperations = map[string]wantGatesOperation{
 	"connection.logout":      {"id expected_revision", 40 * time.Second},
 	"connection.restart":     {"id expected_revision", 40 * time.Second},
 	"connection.forget-auth": {"id expected_revision", 40 * time.Second},
-	"rule.create":            {"group_id destination", 5 * time.Second},
-	"rule.update":            {"id expected_revision group_id destination", 5 * time.Second},
+	"rule.create":            {"group_id destination port", 5 * time.Second},
+	"rule.update":            {"id expected_revision group_id destination port", 5 * time.Second},
 	"rule.delete":            {"id expected_revision", 5 * time.Second},
 	"routing.preview":        {"", 310 * time.Second},
 	"routing.apply":          {"plan_id", 310 * time.Second},
@@ -57,6 +57,7 @@ type wantGatesChange struct {
 }
 
 type wantGatesPreview struct {
+	StagedGroupIDs          []string                                   `json:"staged_group_ids,omitempty"`
 	PlanID                  string                                     `json:"plan_id"`
 	DesiredRevision         *wantGatesRevision                         `json:"desired_revision"`
 	Ingress                 []string                                   `json:"ingress"`
