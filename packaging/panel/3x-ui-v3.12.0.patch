@@ -12,7 +12,7 @@
 +  { path: '/want-gates', titleKey: 'menu.wantGates', icon: GlobalOutlined, component: WantGatesPage },
 --- a/internal/web/translation/en-US.json
 +++ b/internal/web/translation/en-US.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/frontend/src/components/command-palette/CommandPalette.tsx
 +++ b/frontend/src/components/command-palette/CommandPalette.tsx
@@ -58,61 +58,62 @@
 +.want-gates-page .ant-card .ant-card-actions,
 --- a/internal/web/translation/ar-EG.json
 +++ b/internal/web/translation/ar-EG.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/es-ES.json
 +++ b/internal/web/translation/es-ES.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/fa-IR.json
 +++ b/internal/web/translation/fa-IR.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/id-ID.json
 +++ b/internal/web/translation/id-ID.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/ja-JP.json
 +++ b/internal/web/translation/ja-JP.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/pt-BR.json
 +++ b/internal/web/translation/pt-BR.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/ru-RU.json
 +++ b/internal/web/translation/ru-RU.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/sk-SK.json
 +++ b/internal/web/translation/sk-SK.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/tr-TR.json
 +++ b/internal/web/translation/tr-TR.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/uk-UA.json
 +++ b/internal/web/translation/uk-UA.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/vi-VN.json
 +++ b/internal/web/translation/vi-VN.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/zh-CN.json
 +++ b/internal/web/translation/zh-CN.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/translation/zh-TW.json
 +++ b/internal/web/translation/zh-TW.json
-@@ -109,0 +110 @@
+@@ -112,0 +113 @@
 +    "wantGates": "Want Gates",
 --- a/internal/web/web.go
 +++ b/internal/web/web.go
-@@ -208 +208,4 @@
--	engine.Use(gzip.Gzip(gzip.DefaultCompression))
+@@ -211 +211,5 @@
+-	engine.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{assetsBasePath})))
 +	// Long authenticated Want Gates operations set a per-response write deadline.
-+	engine.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPathsRegexs([]string{
-+		`/panel/api/want-gates/operations/[^/]+$`,
-+	})))
++	engine.Use(gzip.Gzip(gzip.DefaultCompression,
++		gzip.WithExcludedPaths([]string{assetsBasePath}),
++		gzip.WithExcludedPathsRegexs([]string{`/panel/api/want-gates/operations/[^/]+$`}),
++	))

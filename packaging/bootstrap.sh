@@ -100,7 +100,7 @@ check_version() {
 preflight() {
     [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || fail 'systemd must be running'
     systemctl is-active --quiet x-ui.service ||
-        fail 'start an existing 3x-ui v3.11.0 installation in x-ui.service'
+        fail 'start an existing 3x-ui installation in x-ui.service'
     panel=/usr/local/x-ui
     xray=$panel/bin/xray-linux-$xray_arch
     [[ -x $panel/x-ui && -x $xray ]] ||
@@ -122,10 +122,13 @@ preflight() {
         ((live_xray)) || fail 'the panel has not started the expected Xray executable; see manual installation'
     fi
     panel_version=$(version_probe "$panel/x-ui" -v) || fail 'cannot read the panel version'
-    [[ $panel_version == 3.11.0 ]] || fail 'bootstrap requires 3x-ui 3.11.0'
     xray_version=$(version_probe "$xray" version) || fail 'cannot read the Xray version'
     read -r product version _ <<< "$xray_version"
-    [[ $product == Xray && $version == 26.10.21 ]] || fail 'bootstrap requires Xray 26.10.21'
+    [[ $product == Xray ]] || fail 'bootstrap requires Xray'
+    case "$panel_version/$version" in
+        3.12.0/26.11.9|3.11.0/26.10.21) ;;
+        *) fail 'bootstrap requires 3x-ui 3.12.0 with Xray 26.11.9 or 3.11.0 with 26.10.21' ;;
+    esac
 
     distribution=$(sed -nE 's/^ID="?([a-z0-9_-]+)"?$/\1/p' /etc/os-release)
     case $distribution in
@@ -163,7 +166,7 @@ preflight() {
         need /usr/sbin/pppd ppp
         need /usr/bin/openfortivpn openfortivpn
         if [[ -x /usr/sbin/pppd ]]; then
-            check_version /usr/sbin/pppd '(^| )2\.4\.9($|[[:space:]])' 'pppd 2.4.9'
+            check_version /usr/sbin/pppd '(^| )(2\.4\.9|2\.5\.2)($|[[:space:]])' 'pppd 2.4.9 or 2.5.2'
         fi
         if [[ -x /usr/bin/openfortivpn ]]; then
             check_version /usr/bin/openfortivpn '^1\.(21|22|23|24)(\.|$)' 'openfortivpn 1.21–1.24'
@@ -180,8 +183,8 @@ preflight() {
         [[ $netbird_version == 0.83.2 ]] || fail 'NetBird 0.83.2 is required'
         need /usr/bin/curl curl
     fi
-    printf 'Platform %s/%s, package manager %s, panel 3.11.0 with Xray 26.10.21\n' \
-        "$distribution" "$architecture" "$manager"
+    printf 'Platform %s/%s, package manager %s, panel %s with Xray %s\n' \
+        "$distribution" "$architecture" "$manager" "$panel_version" "$version"
     if (( ${#packages[@]} )); then
         printf 'Missing selected executables:'
         printf ' %s' "${missing_paths[@]}"
@@ -468,7 +471,7 @@ if (( ${#packages[@]} )); then
         case $package in
             openvpn) pattern='(^|:)2\.6\.' ;;
             openfortivpn) pattern='(^|:)1\.(21|22|23|24)\.' ;;
-            ppp) pattern='(^|:)2\.4\.9($|[-+])' ;;
+            ppp) pattern='(^|:)(2\.4\.9|2\.5\.2)($|[-+])' ;;
             *) continue ;;
         esac
         offered=$(candidate_version "$package") || fail "no package candidate for $package"
@@ -488,7 +491,7 @@ if ((native)); then
 fi
 if [[ -v protocols[openvpn] ]]; then check_version /usr/sbin/openvpn '^OpenVPN 2\.6\.' 'OpenVPN 2.6.x'; fi
 if [[ -v protocols[forti] ]]; then
-    check_version /usr/sbin/pppd '(^| )2\.4\.9($|[[:space:]])' 'pppd 2.4.9'
+    check_version /usr/sbin/pppd '(^| )(2\.4\.9|2\.5\.2)($|[[:space:]])' 'pppd 2.4.9 or 2.5.2'
     check_version /usr/bin/openfortivpn '^1\.(21|22|23|24)(\.|$)' 'openfortivpn 1.21–1.24'
 fi
 if [[ -v protocols[wireguard] ]]; then check_version /usr/bin/wg '^wireguard-tools v' 'wireguard-tools'; fi

@@ -13,7 +13,7 @@ Optional target-resource checks switch data and DNS together within a group.
 
 The Rust binary manages groups, VLESS/OpenVPN/Forti profiles, domain/IP rules and connection
 DNS through a Unix
-socket. A preview and explicit apply configure 3x-ui 3.11.0 with Xray 26.10.21.
+socket. A preview and explicit apply configure 3x-ui 3.12.0 with Xray 26.11.9.
 The existing 3x-ui 3.8.5 and Xray 26.9.9 pair also works with the CLI.
 TCP/UDP over IPv4/IPv6 are verified separately; unavailable combinations are
 blocked. Operators can limit each connection and verify a prepared connection
@@ -60,7 +60,7 @@ Xray restarts is not guaranteed.
 
 ## Installation
 
-[Install wgates](docs/bootstrap.md) beside an existing 3x-ui 3.11.0 gateway.
+[Install wgates](docs/bootstrap.md) beside an existing 3x-ui 3.12.0 gateway.
 The Linux packages target systemd on x86_64 and aarch64.
 See [Want Gates in 3x-ui](docs/panel.md) for embedded status and management.
 

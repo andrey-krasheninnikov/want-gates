@@ -64,7 +64,7 @@ Usage:
   wgates --version
 
 All management commands accept --socket PATH. Saving changes desired state only.
-Routing supports 3x-ui 3.11.0 with Xray 26.10.21 and 3.8.5 with 26.9.9.
+Routing supports 3x-ui 3.12.0 with Xray 26.11.9, 3.11.0 with 26.10.21 and 3.8.5 with 26.9.9.
 Apply explicitly names a reviewed plan.
 
 Defaults:

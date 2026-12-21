@@ -23,11 +23,11 @@ jobs:
           - runner: ubuntu-24.04
             arch: x86_64
             panel_arch: amd64
-            panel_sha: 0ddfa4702f595442e2962acd81addc768fdacaa4ff2672c971a0463dae744916
+            panel_sha: 1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2
           - runner: ubuntu-24.04-arm
             arch: aarch64
             panel_arch: arm64
-            panel_sha: f50b4c30fd919d018f2f4c3d8db53a4ca027503d581328727770afb116a79d90
+            panel_sha: 0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c3
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
@@ -57,7 +57,7 @@ jobs:
           trap 'rm -rf -- "$fixture"' EXIT
           curl --fail --silent --show-error --location --retry 3 \
             --output "$fixture/panel.tar.gz" \
-            "https://github.com/MHSanaei/3x-ui/releases/download/v3.11.0/x-ui-linux-$PANEL_ARCH.tar.gz"
+            "https://github.com/MHSanaei/3x-ui/releases/download/v3.12.0/x-ui-linux-$PANEL_ARCH.tar.gz"
           printf '%s  %s\n' "$PANEL_SHA" "$fixture/panel.tar.gz" | sha256sum --check --strict
           tar -xzf "$fixture/panel.tar.gz" -C "$fixture"
           image=docker.io/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
@@ -104,8 +104,8 @@ jobs:
           trap 'rm -rf -- "$fixture"' EXIT
           curl --fail --silent --show-error --location --retry 3 \
             --output "$fixture/panel.tar.gz" \
-            https://github.com/MHSanaei/3x-ui/releases/download/v3.11.0/x-ui-linux-amd64.tar.gz
-          printf '0ddfa4702f595442e2962acd81addc768fdacaa4ff2672c971a0463dae744916  %s\n' \
+            https://github.com/MHSanaei/3x-ui/releases/download/v3.12.0/x-ui-linux-amd64.tar.gz
+          printf '1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2  %s\n' \
             "$fixture/panel.tar.gz" | sha256sum --check --strict
           tar -xzf "$fixture/panel.tar.gz" -C "$fixture"
           (cd dist && sha256sum --check --strict SHA256SUMS)
@@ -125,7 +125,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           cache: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

@@ -135,7 +135,7 @@ def acceptance(stand):
     unavailable = request(stand, route, headers=auth)
     assert unavailable["status"] == 503 and unavailable["cache_control"] == "no-store"
     subprocess.run(["systemctl", "start", stand["unit"].name], check=True, timeout=20)
-    control("status")
+    stand["wait_for_control"]()
     assert status(stand, auth)["groups"][0]["name"] == "Saved only"
     print("Rebuilt panel authorization, sanitized status, observed routing and service recovery passed")
 

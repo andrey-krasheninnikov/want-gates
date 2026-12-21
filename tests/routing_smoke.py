@@ -274,7 +274,7 @@ def main(binary, panel_root, native_acceptance=None, extra_udp_targets=(), extra
     binary, panel_root = Path(binary).resolve(strict=True), Path(panel_root).resolve(strict=True)
     xray = next((panel_root / 'bin').glob('xray-linux-*'))
     xray_version = checked(str(xray), 'version').stdout.split()[1]
-    panel_version = {'26.9.9': '3.8.5', '26.10.21': '3.11.0'}[xray_version]
+    panel_version = {'26.9.9': '3.8.5', '26.10.21': '3.11.0', '26.11.9': '3.12.0'}[xray_version]
     prefix = f'wgates-routing-{os.getpid()}'
     names = {key: f'{prefix}-{key}' for key in ['client', 'gateway', 'a', 'b', 'resource']}
     unit = Path('/run/systemd/system') / f'{prefix}.service'
@@ -340,10 +340,24 @@ def main(binary, panel_root, native_acceptance=None, extra_udp_targets=(), extra
 
         tls=work/'tls';tls.mkdir(mode=0o700)
         checked('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=Routing test CA','-keyout',str(tls/'ca.key'),'-out',str(tls/'ca.crt'))
-        for label,host,days in [('valid','health.corp.test','1'),('wrong','wrong.corp.test','1'),('expired','health.corp.test','-1')]:
+        for label, host in [('valid', 'health.corp.test'), ('wrong', 'wrong.corp.test'), ('expired', 'health.corp.test')]:
             checked('openssl','req','-new','-newkey','rsa:2048','-nodes','-subj',f'/CN={host}','-keyout',str(tls/f'{label}.key'),'-out',str(tls/f'{label}.csr'))
             (tls/'extensions').write_text(f'subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\n')
-            checked('openssl','x509','-req','-in',str(tls/f'{label}.csr'),'-CA',str(tls/'ca.crt'),'-CAkey',str(tls/'ca.key'),'-CAcreateserial','-days',days,'-extfile',str(tls/'extensions'),'-out',str(tls/f'{label}.crt'))
+            if label == 'expired':
+                # New OpenSSL versions reject a negative certificate lifetime.
+                (tls/'index').touch()
+                (tls/'serial').write_text('1000\n')
+                (tls/'ca.cnf').write_text(
+                    f'[ca]\ndefault_ca=test\n[test]\ndatabase={tls}/index\nserial={tls}/serial\n'
+                    f'new_certs_dir={tls}\ndefault_md=sha256\npolicy=subject\n[subject]\ncommonName=supplied\n'
+                )
+                checked('openssl', 'ca', '-config', str(tls/'ca.cnf'), '-batch', '-notext',
+                        '-startdate', '200101000000Z', '-enddate', '200102000000Z',
+                        '-cert', str(tls/'ca.crt'), '-keyfile', str(tls/'ca.key'),
+                        '-in', str(tls/'expired.csr'), '-extfile', str(tls/'extensions'),
+                        '-out', str(tls/'expired.crt'))
+            else:
+                checked('openssl','x509','-req','-in',str(tls/f'{label}.csr'),'-CA',str(tls/'ca.crt'),'-CAkey',str(tls/'ca.key'),'-CAcreateserial','-days','1','-extfile',str(tls/'extensions'),'-out',str(tls/f'{label}.crt'))
         events = work / 'events.jsonl'
         resource_process = spawn('resource', ['python3', __file__, '--resource', events, *extra_udp_witnesses], 'resources')
         capture = spawn('resource',['tcpdump','-ni','any','-l','tcp port 18080 or port 15353 or port 53'],'resource-packets')
@@ -451,10 +465,13 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
             assert token not in result.stdout and all(identity not in result.stdout for identity in ids.values())
             return json.loads(result.stdout)
 
-        deadline=time.monotonic()+10
-        while run(str(installed),'status','--socket',str(runtime/'control.sock')).returncode:
-            assert time.monotonic()<deadline,'control service did not become ready'
-            time.sleep(0.1)
+        def wait_for_control():
+            deadline = time.monotonic() + 10
+            while run(str(installed), 'status', '--socket', str(runtime/'control.sock')).returncode:
+                assert time.monotonic() < deadline, 'control service did not become ready'
+                time.sleep(0.1)
+
+        wait_for_control()
         flag=work/'fault-mode'
         proxy=spawn('gateway',['python3',__file__,'--proxy',flag],'fault-proxy')
         deadline=time.monotonic()+10
@@ -468,6 +485,7 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
         if acceptance is not None:
             acceptance(dict(
                 ns=ns, spawn=spawn, control=control, api=api, work=work, installed=installed,
+                wait_for_control=wait_for_control,
                 xray=xray, prefix=prefix, events=events, names=names, ids=ids, outbound=outbound,
                 panel_login=panel_login, panel_token=token, unit=unit, fault_flag=flag,
             ))
@@ -804,9 +822,7 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
         assert foreign_dns['servers'][1] in current['xraySetting']['dns']['servers']
         assert any(rule.get('ruleTag')=='xui-dns-allow' and '192.168.1.53' in rule['ip'] and rule['port']=='15353' for rule in current['xraySetting']['routing']['rules'])
         checked('systemctl','restart',unit.name)
-        deadline=time.monotonic()+10
-        while run(str(installed),'status','--socket',str(runtime/'control.sock')).returncode:
-            assert time.monotonic()<deadline;time.sleep(0.1)
+        wait_for_control()
         lookup(cached,expected='10.220.0.10')
         print('domain-only groups, exact/suffix priority, sniffed names, A/AAAA/CNAME, TCP/UDP DNS, resolver isolation, DNS recovery, primary switch, restart and no DNS leaks passed')
         # Explicit apply activates one shared path for data and protected DNS.
@@ -960,9 +976,7 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
         control('group','update',groups['a'],'--healthcheck-file','-',payload=policy)
         preview=control('routing','preview')['data'];control('routing','apply',preview['plan_id'])
         checked('systemctl','restart',unit.name)
-        deadline=time.monotonic()+10
-        while run(str(installed),'status','--socket',str(runtime/'control.sock')).returncode:
-            assert time.monotonic()<deadline;time.sleep(0.1)
+        wait_for_control()
         await_health(lambda g:g['selected_connection']==connections['a'] and g['connections'][connections['a']]['state']=='healthy')
         tls_events=[json.loads(line) for line in events.read_text().splitlines()]
         assert any(e['transport']=='tls-sni' and e['marker']=='health.corp.test' for e in tls_events)
@@ -991,9 +1005,7 @@ with urllib.request.urlopen(req,timeout=10) as response: print(response.read().d
         for path in (state/'routing').glob('*.json'):
             assert path.stat().st_mode&0o777==0o600 and path.stat().st_uid==uid
         checked('systemctl','restart',unit.name)
-        deadline=time.monotonic()+10
-        while run(str(installed),'status','--socket',str(runtime/'control.sock')).returncode:
-            assert time.monotonic()<deadline;time.sleep(0.1)
+        wait_for_control()
         assert control('routing','status')['data']['last_observation']['state']=='partial'
         print('VLESS ingress packets, longest-prefix routing, unmatched direct, partial capabilities, no direct/cross-group leaks, restart and preservation passed')
     except BaseException:

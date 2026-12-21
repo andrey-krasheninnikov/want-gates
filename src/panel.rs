@@ -51,8 +51,11 @@ fn temporary_io(kind: io::ErrorKind) -> bool {
 }
 
 pub const MAX_PANEL: usize = 16 * 1024 * 1024;
-pub(crate) const SUPPORTED_STACKS: [(&str, &str); 2] =
-    [("3.8.5", "26.9.9"), ("3.11.0", "26.10.21")];
+pub(crate) const SUPPORTED_STACKS: [(&str, &str); 3] = [
+    ("3.8.5", "26.9.9"),
+    ("3.11.0", "26.10.21"),
+    ("3.12.0", "26.11.9"),
+];
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -241,7 +244,7 @@ impl Client {
                         == Some(xray)
             })
             .ok_or_else(|| invalid(
-                "incompatible deployment; require 3x-ui 3.11.0 with Xray 26.10.21 or 3.8.5 with Xray 26.9.9",
+                "incompatible deployment; require 3x-ui 3.12.0 with Xray 26.11.9, 3.11.0 with 26.10.21 or 3.8.5 with Xray 26.9.9",
             ))?;
         Ok(
             json!({"panel_version":panel,"xray_version":xray,"running":value["xray"]["state"]=="running",

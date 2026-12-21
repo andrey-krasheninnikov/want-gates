@@ -198,26 +198,44 @@ fn ok(s: &Service, args: &[&str], input: Option<&str>) -> Value {
 #[test]
 fn panel_preflight_accepts_the_latest_pair_and_rejects_mixed_versions() {
     let service = Service::start();
-    let panel = Panel::with_versions("v3.11.0", "v26.10.21");
-    ok(
-        &service,
-        &["panel", "configure", "--file", "-"],
-        Some(&json!({"url":panel.url,"token":"private-panel-token"}).to_string()),
-    );
-    let ready = ok(&service, &["panel", "preflight"], None);
-    assert_eq!(ready["data"]["panel_version"], "3.11.0");
-    assert_eq!(ready["data"]["xray_version"], "26.10.21");
+    for (panel_version, xray_version) in [
+        ("3.8.5", "26.9.9"),
+        ("3.11.0", "26.10.21"),
+        ("v3.12.0", "v26.11.9"),
+    ] {
+        let panel = Panel::with_versions(panel_version, xray_version);
+        ok(
+            &service,
+            &["panel", "configure", "--file", "-"],
+            Some(&json!({"url":panel.url,"token":"private-panel-token"}).to_string()),
+        );
+        let ready = ok(&service, &["panel", "preflight"], None);
+        assert_eq!(
+            ready["data"]["panel_version"],
+            panel_version.trim_start_matches('v')
+        );
+        assert_eq!(
+            ready["data"]["xray_version"],
+            xray_version.trim_start_matches('v')
+        );
+    }
 
-    let mixed = Panel::with_versions("3.11.0", "26.9.9");
-    ok(
-        &service,
-        &["panel", "configure", "--file", "-"],
-        Some(&json!({"url":mixed.url,"token":"private-panel-token"}).to_string()),
-    );
-    let result = command(&service, &["panel", "preflight"], None);
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("incompatible deployment"));
-    assert_eq!(*mixed.writes.lock().unwrap(), 0);
+    for (panel_version, xray_version) in [
+        ("3.11.0", "26.9.9"),
+        ("3.12.0", "26.10.21"),
+        ("3.11.0", "26.11.9"),
+    ] {
+        let mixed = Panel::with_versions(panel_version, xray_version);
+        ok(
+            &service,
+            &["panel", "configure", "--file", "-"],
+            Some(&json!({"url":mixed.url,"token":"private-panel-token"}).to_string()),
+        );
+        let result = command(&service, &["panel", "preflight"], None);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("incompatible deployment"));
+        assert_eq!(*mixed.writes.lock().unwrap(), 0);
+    }
 }
 
 #[test]
