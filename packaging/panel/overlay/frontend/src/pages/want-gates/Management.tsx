@@ -90,7 +90,7 @@ export default function Management({
     },
     {
       label: 'Destination rules',
-      options: state.rules.map((row) => ({ value: `rule:${row.id}`, label: row.destination })),
+      options: state.rules.map((row) => ({ value: `rule:${row.id}`, label: row.port ? `${row.destination}:${row.port}` : row.destination })),
     },
   ];
   const native = state.connections.filter((row) => row.protocol !== 'vless');
@@ -308,6 +308,9 @@ export default function Management({
           ) : (
             <p>No saved configuration changes.</p>
           )}
+          {Boolean(preview.staged_group_ids?.length) && (
+            <Alert type="info" showIcon title={`Diagnostics only. Ingress unchanged for ${preview.staged_group_ids?.map((id) => groupNames.get(id) ?? id).join(', ')}`} />
+          )}
           <Typography.Title level={3}>Proposed destination rules</Typography.Title>
           <Table
             rowKey="id"
@@ -316,6 +319,7 @@ export default function Management({
             scroll={{ x: 480 }}
             columns={[
               { title: 'Destination', dataIndex: 'destination' },
+              { title: 'Port', render: (_, rule) => rule.port ?? 'All' },
               {
                 title: 'Company group',
                 render: (_, rule) => groupNames.get(rule.group_id) ?? rule.group_id,

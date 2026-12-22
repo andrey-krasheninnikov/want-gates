@@ -51,14 +51,14 @@ Usage:
   wgates connection logout ID|restart ID|forget-auth ID
   wgates connection list [--group ID] [--sort group|name]
   wgates connection show ID|update ID [--name NAME] [--group ID] [--file PATH|-] [--dns URI|-] [--capabilities LIST|all|none]|delete ID
-  wgates rule create --group ID --destination DOMAIN_OR_IP_OR_CIDR
+  wgates rule create --group ID --destination DOMAIN_OR_IP_OR_CIDR [--port PORT]
   wgates rule list [--group ID]
-  wgates rule show ID|update ID [--group ID] [--destination DOMAIN_OR_IP_OR_CIDR]|delete ID
+  wgates rule show ID|update ID [--group ID] [--destination DOMAIN_OR_IP_OR_CIDR] [--port PORT|-]|delete ID
   wgates panel configure --file PATH|-
   wgates panel preflight
   wgates routing scope --file PATH|-
   wgates routing preview|status
-  wgates routing diagnose HOST_OR_IP --capability tcp_ipv4|udp_ipv4|tcp_ipv6|udp_ipv6 [--probe]
+  wgates routing diagnose HOST_OR_IP [--port PORT] --capability tcp_ipv4|udp_ipv4|tcp_ipv6|udp_ipv6 [--probe]
   wgates routing logs [--limit N]
   wgates routing apply PLAN_ID|recover PLAN_ID
   wgates --version

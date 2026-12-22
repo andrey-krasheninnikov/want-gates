@@ -492,3 +492,89 @@ fn scoped_routing_and_hosts_can_be_configured_with_cli_stdin() {
     let loaded = ok(&service, &["group", "show", id], None);
     assert_eq!(loaded["data"]["hosts"]["app.example"], "10.2.3.4");
 }
+
+#[test]
+fn scoped_port_matches_only_the_requested_destination_port() {
+    let mut s = Service::start();
+    let group = ok(&s, &["group", "create", "--name", "Office"], None)["data"].clone();
+    let id = group["id"].as_str().unwrap();
+    let scope = serde_json::json!({"ingress_tags":["work"],"group_ids":[id]});
+    ok(
+        &s,
+        &["routing", "scope", "--file", "-"],
+        Some(&scope.to_string()),
+    );
+    let create = |dest, port| {
+        run(
+            &s,
+            &[
+                "rule",
+                "create",
+                "--destination",
+                dest,
+                "--group",
+                id,
+                "--port",
+                port,
+            ],
+            None,
+        )
+    };
+    for (dest, port) in [
+        ("full:db.example", "0"),
+        ("full:db.example", "65536"),
+        ("10.0.0.1", "443"),
+    ] {
+        assert!(!create(dest, port).status.success());
+    }
+    let rule = ok(
+        &s,
+        &[
+            "rule",
+            "create",
+            "--destination",
+            "full:db.example",
+            "--group",
+            id,
+            "--port",
+            "14444",
+        ],
+        None,
+    )["data"]
+        .clone();
+    assert_eq!(rule["port"], 14444);
+    assert!(!create("full:db.example", "14444").status.success());
+    assert!(s.stop().success());
+    s.start_again();
+    let diagnose = |host, port| {
+        ok(
+            &s,
+            &[
+                "routing",
+                "diagnose",
+                host,
+                "--port",
+                port,
+                "--capability",
+                "tcp_ipv4",
+            ],
+            None,
+        )["data"]["desired"]
+            .clone()
+    };
+    assert_eq!(diagnose("db.example", "14444")["rule_id"], rule["id"]);
+    assert_eq!(diagnose("db.example", "443")["decision"], "unmatched");
+    assert_eq!(diagnose("alt.db.example", "14444")["decision"], "unmatched");
+    ok(
+        &s,
+        &[
+            "rule",
+            "update",
+            rule["id"].as_str().unwrap(),
+            "--port",
+            "-",
+        ],
+        None,
+    );
+    assert_eq!(diagnose("db.example", "443")["rule_id"], rule["id"]);
+}

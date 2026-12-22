@@ -39,11 +39,11 @@ pub fn run(kind: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<(
             "--healthcheck-file",
             "--hosts-file",
         ],
-        ("rule", "create" | "update") => &["--group", "--destination"],
+        ("rule", "create" | "update") => &["--group", "--destination", "--port"],
         ("rule", "list") => &["--group"],
         ("panel", "configure") | ("routing", "scope") => &["--file"],
         ("panel", "preflight") | ("routing", "preview" | "status" | "apply" | "recover") => &[],
-        ("routing", "diagnose") => &["--capability", "--probe"],
+        ("routing", "diagnose") => &["--capability", "--probe", "--port"],
         ("routing", "logs") => &["--limit"],
         ("rule", "show" | "delete") => &[],
         ("group", "list" | "show" | "delete") => &[],
@@ -153,6 +153,18 @@ pub fn run(kind: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<(
     }
     if kind == "group" && action == "create" && request.get("name").is_none() {
         return Err(invalid("--name is required"));
+    }
+    if let Some(value) = options.get("--port") {
+        request["port"] = if value == "-" && action == "update" {
+            Value::Null
+        } else {
+            json!(
+                value
+                    .to_str()
+                    .and_then(|v| v.parse::<std::num::NonZeroU16>().ok())
+                    .ok_or_else(|| invalid("port must be 1 through 65535"))?
+            )
+        };
     }
     if let Some(value) = options.get("--limit") {
         request["limit"] = json!(

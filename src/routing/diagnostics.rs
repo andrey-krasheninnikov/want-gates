@@ -93,10 +93,10 @@ impl Destination {
         Ok(Self::Host(domain_name(value)?))
     }
 
-    fn rule<'a>(&self, config: &'a Config) -> Option<&'a Rule> {
+    fn rule<'a>(&self, config: &'a Config, port: Option<u16>) -> Option<&'a Rule> {
         match self {
             Self::Ip(ip) => network_winner(config, *ip),
-            Self::Host(name) => crate::domain::winner(config, name),
+            Self::Host(name) => crate::domain::active_rule(config, name, port),
         }
     }
 
@@ -106,9 +106,10 @@ impl Destination {
         matrix: &Matrix,
         capability: &str,
         working: Option<&Working>,
+        port: Option<u16>,
     ) -> Value {
         let hostname = matches!(self, Self::Host(_));
-        let Some(rule) = self.rule(config) else {
+        let Some(rule) = self.rule(config, port) else {
             return json!({"decision":"unmatched","reason":"no_rule","rule_id":null,"group_id":null,
                 "connection":null,"candidates":[],"candidate_count":0,"dns":{"mode":if hostname{"panel_default"}else{"not_required"}}});
         };
@@ -137,11 +138,20 @@ impl Destination {
             .map_or("primary_missing", |reason| {
                 crate::capability::public_reason(reason)
             });
-        let dns_reason = reasons
-            .and_then(|row| row.get("dns"))
-            .map_or("dns_missing", |reason| {
-                crate::capability::public_reason(reason)
-            });
+        let dns_reason = if scoped {
+            // The namespace resolves the healthcheck name without an independent DNS probe.
+            if effective_dns.is_some() {
+                "not_checked"
+            } else {
+                "dns_missing"
+            }
+        } else {
+            reasons
+                .and_then(|row| row.get("dns"))
+                .map_or("dns_missing", |reason| {
+                    crate::capability::public_reason(reason)
+                })
+        };
         let reason = if traffic_allowed && !dns_allowed {
             dns_reason
         } else {
@@ -306,13 +316,17 @@ impl Service {
         } else {
             "unapplied"
         };
-        let desired = destination.report(config, &initial_matrix(config), capability, None);
+        let port: Option<std::num::NonZeroU16> = serde_json::from_value(request["port"].clone())
+            .map_err(|_| invalid("invalid destination port"))?;
+        let port = port.map(|p| p.get());
+        let desired = destination.report(config, &initial_matrix(config), capability, None, port);
         let last_observed = working.as_ref().map(|working| {
             let mut observed = destination.report(
                 &working.effective_config(),
                 &working.matrix,
                 capability,
                 Some(working),
+                port,
             );
             if let Some(candidates) = observed["candidates"].as_array_mut()
                 && candidates
@@ -342,7 +356,7 @@ impl Service {
             Destination::Host(host) => host,
         };
         let mut data = json!({
-            "destination":name,"capability":capability,"mode":"synthetic",
+            "destination":name,"port":port,"capability":capability,"mode":"synthetic",
             "desired_revision":config.revision,"runtime":runtime,
             "observed_revision":working.as_ref().map(|w|w.config.revision),
             "observed_at":status["observed_at"],"desired":desired,"last_observed":last_observed,

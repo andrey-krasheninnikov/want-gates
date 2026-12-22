@@ -9,6 +9,8 @@ pub struct Rule {
     pub id: String,
     pub group_id: String,
     pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<std::num::NonZeroU16>,
     pub revision: u64,
 }
 

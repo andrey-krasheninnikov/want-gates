@@ -26,6 +26,13 @@ function emptyStatus(): WantGatesSnapshot {
 }
 
 describe('Want Gates status', () => {
+  it('distinguishes a port-limited rule from all ports', () => {
+    const state = emptyStatus();
+    state.rules.push({ id: 'r4', revision: '4', destination: 'full:db.test', group_id: 'g1', port: 14444 });
+    render(<WantGatesStatus state={state} />);
+    expect(screen.getByText('14444')).toBeTruthy();
+  });
+
   it('shows the empty objects and separates unapplied desired routing', () => {
     render(<WantGatesStatus state={emptyStatus()} />);
     expect(screen.getByText('Desired revision 3')).toBeTruthy();

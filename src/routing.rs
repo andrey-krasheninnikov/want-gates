@@ -403,6 +403,9 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
             ));
         }
     }
+    if let Some(previous) = working {
+        validate_staging(&previous.config, &input.config)?;
+    }
     crate::scope::validate_routing(&input.config)?;
     crate::domain::validate(input, base)?;
     for group in &input.config.groups {
@@ -411,6 +414,85 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
     crate::health::validate_groups(&input.config)?;
     Ok(tags)
 }
+fn validate_staging(before: &Config, after: &Config) -> io::Result<()> {
+    let Some(scope) = &after.scope else {
+        return Ok(());
+    };
+    if scope.staged_group_ids.is_empty() {
+        return Ok(());
+    }
+    if before.scope.as_ref().is_some_and(|s| {
+        s.ingress_tags
+            .iter()
+            .any(|t| !scope.ingress_tags.contains(t))
+    }) {
+        return Err(invalid("keep current ingress tags while staging"));
+    }
+    for old in &before.rules {
+        if crate::scope::staged(before, &old.group_id) {
+            continue;
+        }
+        let same_target = |r: &Rule| r.destination == old.destination && r.port == old.port;
+        if crate::scope::staged(after, &old.group_id)
+            || after.rules.iter().any(|r| {
+                crate::scope::staged(after, &r.group_id) && (old.id == r.id || same_target(r))
+            })
+            || (before.scope.is_some()
+                && !after
+                    .rules
+                    .iter()
+                    .any(|r| r.group_id == old.group_id && same_target(r)))
+        {
+            return Err(invalid(
+                "keep active rules and groups in place while staging",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn promotions(previous: Option<&Working>, input: &Input) -> io::Result<Vec<String>> {
+    let Some(w) = previous else {
+        return Ok(Vec::new());
+    };
+    let mut expected = w.config.clone();
+    let Some(scope) = &mut expected.scope else {
+        return Ok(Vec::new());
+    };
+    let mut groups = Vec::new();
+    scope.staged_group_ids.retain(|id| {
+        if input.config.groups.iter().any(|g| g.id == *id)
+            && !crate::scope::staged(&input.config, id)
+        {
+            groups.push(id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if groups.is_empty() {
+        return Ok(groups);
+    }
+    expected.revision = input.config.revision;
+    if digest(&expected)? != digest(&input.config)? || input.profiles != w.profiles {
+        return Err(invalid(
+            "apply changes while staged before promoting a group",
+        ));
+    }
+    for group in &groups {
+        if !w
+            .selected
+            .get(group)
+            .and_then(Option::as_ref)
+            .and_then(|id| w.health.get(id))
+            .is_some_and(|h| h.fresh && h.available && h.reason == "verified")
+        {
+            return Err(invalid("promotion requires a verified staged connection"));
+        }
+    }
+    Ok(groups)
+}
+
 fn initial_matrix(config: &Config) -> Matrix {
     config
         .groups
@@ -426,7 +508,11 @@ fn initial_matrix(config: &Config) -> Matrix {
                             None => "primary_missing",
                             Some(connection) => crate::capability::connection_limit(connection, c)
                                 .unwrap_or_else(|| {
-                                    if probe_configured(g, c) {
+                                    if probe_configured(g, c)
+                                        || (config.scope.is_some()
+                                            && *c == "tcp_ipv4"
+                                            && g.healthcheck.is_some())
+                                    {
                                         "candidate"
                                     } else {
                                         "probe_missing"
@@ -468,6 +554,9 @@ fn initial_matrix(config: &Config) -> Matrix {
                 result.insert("dns".into(), state.into());
             }
             if g.healthcheck.is_some() {
+                if config.scope.is_some() {
+                    result.insert("dns".into(), "healthcheck_pending".into());
+                }
                 for reason in result.values_mut() {
                     if !matches!(reason.as_str(), "configured_limit" | "protocol_limit") {
                         *reason = "healthcheck_pending".into();
@@ -571,6 +660,10 @@ fn blocking_prefix(template: &Value, rules: &[Value]) -> usize {
 fn scoped_domains(input: &Input, tags: &[String], matrix: &Matrix) -> Vec<Value> {
     let mut routes = Vec::new();
     for (domain, rule) in crate::domain::rules(&input.config) {
+        if crate::scope::staged(&input.config, &rule.group_id) {
+            continue;
+        }
+        let first = routes.len();
         let group = input
             .config
             .groups
@@ -592,6 +685,11 @@ fn scoped_domains(input: &Input, tags: &[String], matrix: &Matrix) -> Vec<Value>
             json!({"type":"field","ruleTag":format!("wgates-{}-block",rule.id),
             "inboundTag":tags,"domain":[domain.pattern()],"outboundTag":"wgates-block"}),
         );
+        if let Some(port) = rule.port {
+            for route in &mut routes[first..] {
+                route["port"] = json!(port.to_string());
+            }
+        }
     }
     routes
 }
@@ -602,31 +700,49 @@ fn verify_scoped_routes(
     matrix: &Matrix,
     tags: &[String],
 ) -> io::Result<()> {
-    for (domain, _) in crate::domain::rules(config) {
+    for (domain, destination) in crate::domain::rules(config) {
+        if crate::scope::staged(config, &destination.group_id) {
+            continue;
+        }
         let mut names = vec![domain.name.clone()];
         if !domain.exact {
             names.push(format!("wgates-check.{}", domain.name));
         }
+        let port = destination.port.map_or(443, |p| p.get());
+        let other_port = destination.port.map(|_| if port == 443 { 80 } else { 443 });
         for name in names {
-            let rule = crate::domain::winner(config, &name).unwrap();
-            let group = config
-                .groups
-                .iter()
-                .find(|group| group.id == rule.group_id)
-                .unwrap();
-            for protocol in ["tcp", "udp"] {
-                let expected = group
-                    .primary
-                    .as_ref()
-                    .filter(|_| allowed(matrix, &group.id, &format!("{protocol}_ipv4")))
-                    .map(|id| format!("wgates-out-{id}"))
-                    .unwrap_or_else(|| "wgates-block".to_owned());
-                for tag in tags {
-                    if client.route_context(tag, "", Some(&name), None, protocol, 443)? != expected
-                    {
-                        return Err(io::Error::other(
-                            "running scoped domain selects an unexpected outbound",
-                        ));
+            for test_port in std::iter::once(port).chain(other_port) {
+                let rule = crate::domain::active_rule(config, &name, Some(test_port));
+                for protocol in ["tcp", "udp"] {
+                    let expected = rule.map(|rule| {
+                        config
+                            .groups
+                            .iter()
+                            .find(|g| g.id == rule.group_id)
+                            .and_then(|g| g.primary.as_ref())
+                            .filter(|_| {
+                                allowed(matrix, &rule.group_id, &format!("{protocol}_ipv4"))
+                            })
+                            .map(|id| format!("wgates-out-{id}"))
+                            .unwrap_or_else(|| "wgates-block".to_owned())
+                    });
+                    for tag in tags {
+                        let observed = client.route_context(
+                            tag,
+                            "",
+                            Some(&name),
+                            None,
+                            protocol,
+                            test_port,
+                        )?;
+                        if expected.as_ref().map_or_else(
+                            || observed.starts_with("wgates-"),
+                            |wanted| wanted != &observed,
+                        ) {
+                            return Err(io::Error::other(
+                                "running scoped domain selects an unexpected outbound",
+                            ));
+                        }
                     }
                 }
             }
@@ -796,7 +912,12 @@ fn render(
         .and_then(|dns| dns.get_mut("servers"))
         .and_then(Value::as_array_mut)
     {
+        let count = servers.len();
         servers.retain(|server| !owned(server));
+        if servers.len() != count {
+            // The panel rebuilds its private DNS exception when managed servers disappear.
+            crate::domain::normalise_panel_dns(template)?;
+        }
     }
     Ok(result)
 }
@@ -901,7 +1022,7 @@ impl Service {
             "panel.preflight" => &[],
             "routing.preview" | "routing.status" => &["summary"],
             "routing.apply" | "routing.recover" => &["plan_id"],
-            "routing.diagnose" => &["destination", "capability", "probe"],
+            "routing.diagnose" => &["destination", "capability", "probe", "port"],
             "routing.logs" => &["limit"],
             "connection.verify" => &["id"],
             "connection.login" => &["id", "expected_revision", "credentials", "remember"],
@@ -1277,6 +1398,7 @@ fn execute(
         let base = client.read()?;
         let working: Option<Working> = optional(&root.join("working.json"))?;
         let ingress = validate(&input, &base, working.as_ref())?;
+        promotions(working.as_ref(), &input)?;
         let mut proxy = match working {
             Some(w) => w.proxy,
             None => Proxy {
@@ -1369,7 +1491,8 @@ fn execute(
         }
         return Ok(
             json!({"plan_id":plan.id,"desired_revision":plan.input.config.revision,"ingress":plan.ingress,"rules":plan.input.config.rules,
-            "dns":crate::domain::describe(&plan.input.config),"panel_dns_rules":plan.candidate.template["routing"]["rules"].as_array().map(|a|a.iter().filter(|v|v["ruleTag"]=="xui-dns-allow").collect::<Vec<_>>()),"capabilities":"conditional_on_runtime_probes","prepared_connections":plan.input.config.connections.iter().map(|c|&c.id).collect::<Vec<_>>(),"eligibility":eligibility(&plan.input.config),"automatic_groups":plan.input.config.groups.iter().filter(|g|g.healthcheck.is_some()).map(|g|json!({"group_id":g.id,"primary":g.primary,"fallbacks":g.fallbacks,"healthcheck":g.healthcheck})).collect::<Vec<_>>(),"unmatched":"direct","unverified":"blocked","sessions_may_interrupt":true}),
+            "staged_group_ids":plan.input.config.scope.as_ref().map(|s|&s.staged_group_ids).cloned().unwrap_or_default(),
+            "dns":crate::domain::describe(&plan.input.config),"panel_dns_rules":plan.candidate.template["routing"]["rules"].as_array().map(|a|a.iter().filter(|v|v["ruleTag"]=="xui-dns-allow").collect::<Vec<_>>()),"capabilities":"conditional_on_runtime_probes","prepared_connections":plan.input.config.connections.iter().map(|c|&c.id).collect::<Vec<_>>(),"eligibility":eligibility(&plan.input.config),"automatic_groups":plan.input.config.groups.iter().filter(|g|g.healthcheck.is_some()).map(|g|json!({"group_id":g.id,"primary":g.primary,"fallbacks":g.fallbacks,"healthcheck":g.healthcheck})).collect::<Vec<_>>(),"unmatched":if plan.input.config.scope.is_some(){"panel"}else{"direct"},"unverified":"blocked","sessions_may_interrupt":true}),
         );
     }
     if command == "routing.recover" {
@@ -1438,6 +1561,22 @@ fn execute(
             "observed panel drift; preview again; no changes applied",
         ));
     }
+    let promoting = promotions(previous.as_ref(), &input)?;
+    if !promoting.is_empty()
+        && let Some(w) = &previous
+    {
+        if w.snapshot != plan.base
+            || plan.native_intents.len() != w.native.len()
+            || plan.native_intents.iter().any(|(id, generation)| {
+                w.native.get(id).is_none_or(|p| &p.generation != generation)
+            })
+        {
+            return Err(invalid(
+                "staged runtime changed; reapply staged configuration",
+            ));
+        }
+        input.native = w.native.clone();
+    }
     let mut journal = Journal {
         plan,
         submitted: Vec::new(),
@@ -1454,7 +1593,7 @@ fn execute(
             .config
             .connections
             .iter()
-            .filter(|c| crate::native::is_native(&c.protocol))
+            .filter(|c| promoting.is_empty() && crate::native::is_native(&c.protocol))
         {
             let generation = journal
                 .plan
@@ -1503,14 +1642,20 @@ fn execute(
             &initial_matrix(&effective_input.config),
         )?;
         private_write(&root.join("journal.json"), &journal)?;
-        let candidate = journal.plan.candidate.clone();
-        submit(root, &client, &mut journal, &candidate)?;
-        wait_routes(
-            &client,
-            &effective_input.config,
-            &initial_matrix(&effective_input.config),
-            &journal.plan.ingress,
-        )?;
+        // Promotion reuses the staged probe routes. Keep current ingress live until checks pass.
+        let candidate = if promoting.is_empty() {
+            let candidate = journal.plan.candidate.clone();
+            submit(root, &client, &mut journal, &candidate)?;
+            wait_routes(
+                &client,
+                &effective_input.config,
+                &initial_matrix(&effective_input.config),
+                &journal.plan.ingress,
+            )?;
+            candidate
+        } else {
+            journal.plan.base.clone()
+        };
         let mut legacy = effective_input.config.clone();
         legacy.rules.retain(|r| {
             !input
@@ -1648,6 +1793,34 @@ fn execute(
             }
         }
         let selected = select(&input.config, &health);
+        if !promoting.is_empty()
+            && let Some(w) = &journal.previous
+        {
+            let latest = crate::native::observe(native, &input.native)?;
+            for group in &promoting {
+                let id = w.selected[group].as_ref().unwrap();
+                if selected.get(group) != w.selected.get(group)
+                    || health.get(id).is_none_or(|h| h.reason != "verified")
+                    || w.native_observations
+                        .get(id)
+                        .zip(native_observations.get(id))
+                        .is_none_or(|(old, now)| {
+                            old.session != now.session
+                                || old.dns != now.dns
+                                || !now.admitted
+                                || latest.get(id).is_none_or(|end| {
+                                    !end.admitted
+                                        || now.session != end.session
+                                        || now.netbird_runtime_changed(end)
+                                })
+                        })
+                {
+                    return Err(invalid(
+                        "staged session or health changed; verify before promotion",
+                    ));
+                }
+            }
+        }
         let effective = effective_config(&effective_input.config, &selected);
         select_matrix(&input.config, &selected, &health, &mut matrix);
         let final_snapshot = render(
@@ -1781,7 +1954,10 @@ fn execute(
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
-            if journal.submitted.is_empty() && !journal.plan.native_intents.is_empty() {
+            if journal.submitted.is_empty()
+                && promoting.is_empty()
+                && !journal.plan.native_intents.is_empty()
+            {
                 recovery_required(root, &mut journal)?;
                 return Err(io::Error::other(format!(
                     "native preparation failed: {error}; inspect routing status and recover the recorded plan"
@@ -2989,6 +3165,78 @@ fn health_cycle(
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+
+    #[test]
+    fn staged_netbird_preserves_forti_and_promotes_only_one_port() {
+        let mut config: crate::store::Config = serde_json::from_value(json!({
+            "schema_version":2,"revision":9,
+            "connections":[
+                {"id":"c3","name":"office","group_id":"g1","protocol":"forti","revision":3,"profile_ref":"fixture"},
+                {"id":"c4","name":"remote","group_id":"g2","protocol":"netbird","revision":4,"profile_ref":"fixture","dns":"tcp://10.2.0.1:53"}
+            ],
+            "groups":[
+                {"id":"g1","name":"Office","revision":5,"primary":"c3","hosts":{"app.example":"10.2.3.4"},"healthcheck":{"target":"https://app.example","required_capabilities":["tcp_ipv4"]}},
+                {"id":"g2","name":"Remote","revision":6,"primary":"c4","healthcheck":{"target":"https://remote.test","required_capabilities":["tcp_ipv4"]}}
+            ],
+            "rules":[
+                {"id":"r7","destination":"app.example","group_id":"g1","revision":7},
+                {"id":"r8","destination":"remote.test","group_id":"g2","revision":8}
+            ],
+            "scope":{"ingress_tags":["work"],"group_ids":["g1","g2"]}
+        })).unwrap();
+        crate::scope::validate_routing(&config).unwrap();
+        assert_eq!(
+            eligibility(&config)["r8"]["dns"]["reason"],
+            "healthcheck_pending"
+        );
+        let mut denied = config.clone();
+        denied.connections[1].allowed_capabilities = vec!["tcp_ipv4".into()];
+        denied.connections[1].dns = Some("udp://10.2.0.1:53".into());
+        assert!(crate::scope::validate_routing(&denied).is_err());
+        config.rules[0].port = std::num::NonZeroU16::new(443);
+        crate::scope::validate_routing(&config).unwrap();
+        let mut fixture = json!(config);
+        fixture["scope"]["staged_group_ids"] = json!(["g2"]);
+        fixture["rules"].as_array_mut().unwrap().push(json!({"id":"r9","destination":"full:db.example","group_id":"g2","revision":9,"port":14444}));
+        config = serde_json::from_value(fixture.clone()).unwrap();
+        crate::scope::validate_routing(&config).unwrap();
+        let mut previous = config.clone();
+        previous.scope.as_mut().unwrap().staged_group_ids.clear();
+        previous.rules[2].group_id = "g1".into();
+        assert!(validate_staging(&previous, &config).is_err());
+        previous.rules[2].id = "r10".into();
+        assert!(validate_staging(&previous, &config).is_err());
+        previous.rules.retain(|rule| rule.id == "r7");
+        validate_staging(&previous, &config).unwrap();
+        let tags = vec!["work".to_owned()];
+        let mut input = Input {
+            config,
+            profiles: BTreeMap::new(),
+            native: Default::default(),
+        };
+        let mut matrix = BTreeMap::from([(
+            "g2".into(),
+            BTreeMap::from([("tcp_ipv4".into(), "verified".into())]),
+        )]);
+        let staged = scoped_domains(&input, &tags, &matrix);
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0]["ruleTag"], "wgates-r7-block");
+        matrix.insert("g1".into(), matrix["g2"].clone());
+        let office = scoped_domains(&input, &tags, &matrix);
+        assert_eq!(office[0]["outboundTag"], "wgates-out-c3");
+        fixture["scope"]["staged_group_ids"] = json!([]);
+        input.config = serde_json::from_value(fixture).unwrap();
+        let active = scoped_domains(&input, &tags, &matrix);
+        assert!(office.iter().all(|route| active.contains(route)));
+        let db = active
+            .iter()
+            .filter(|r| r["domain"] == json!(["full:db.example"]))
+            .collect::<Vec<_>>();
+        assert_eq!(db.len(), 2);
+        assert_eq!(db[0]["outboundTag"], "wgates-out-c4");
+        assert_eq!(db[1]["outboundTag"], "wgates-block");
+        assert!(db.iter().all(|r| r["port"] == "14444"));
+    }
 
     #[test]
     fn scoped_render_preserves_panel_policy_and_blocks_unverified_names() {

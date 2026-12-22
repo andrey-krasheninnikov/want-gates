@@ -46,6 +46,21 @@ rejected. More-specific prefixes take
 priority, including their blocking rules. IPv4-mapped IPv6 notation is rejected;
 use IPv4 notation instead.
 
+### Port-specific domain rules
+
+For a scoped ingress, add `--port 14444` to `rule create` or `rule update`
+to match only that destination port. Use `--port -` on update to clear it.
+The local API accepts a numeric `port` from 1 through 65535 or null to clear.
+The default covers every port. IP and CIDR rules do not accept a port.
+
+Domain specificity takes precedence. At the same name and match type,
+the matching port wins over the all-port rule. A port-specific block
+uses the same constraint. Other ports continue through the remaining
+rules. Include `--port` in `routing diagnose` to check a port-specific rule.
+Without it, diagnosis considers only rules that cover every port.
+[NetBird staging](netbird.md#stage-a-scoped-group-alongside-forti) keeps
+diagnostics available while leaving the selected ingress policy in place.
+
 ## Diagnose a destination
 
 ```sh

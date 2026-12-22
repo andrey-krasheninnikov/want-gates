@@ -20,7 +20,8 @@ export const previewSchema = z.object({
   desired_revision: revision,
   base_revision: revision.nullable(),
   ingress: z.array(z.string()).nullable(),
-  rules: z.array(z.object({ id: nonempty, destination: nonempty, group_id: nonempty })).nullable(),
+  staged_group_ids: z.array(nonempty).optional(),
+  rules: z.array(z.object({ id: nonempty, destination: nonempty, port: z.number().int().min(1).max(65535).optional(), group_id: nonempty })).nullable(),
   eligibility: z
     .record(
       z.string(),
