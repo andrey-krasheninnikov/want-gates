@@ -91,7 +91,8 @@ save this scope in a private file.
 
 1. Run `wgates routing scope --file scope.json`, preview the changes and apply.
    Staging prepares the connection and diagnostic routes. The existing ingress
-   policy still handles those names. Panel updates can interrupt sessions.
+   policy still handles those names. Keep existing scoped ingress tags and
+   active rules in place during staging. Panel updates can interrupt sessions.
 2. Authenticate the new peer. Check the selected connection and resource
    health. Verify private and exit paths through the diagnostic listener.
 3. Remove `g2` from `staged_group_ids` only. Preview and apply again.

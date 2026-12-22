@@ -138,11 +138,20 @@ impl Destination {
             .map_or("primary_missing", |reason| {
                 crate::capability::public_reason(reason)
             });
-        let dns_reason = reasons
-            .and_then(|row| row.get("dns"))
-            .map_or("dns_missing", |reason| {
-                crate::capability::public_reason(reason)
-            });
+        let dns_reason = if scoped {
+            // The namespace resolves the healthcheck name without an independent DNS probe.
+            if effective_dns.is_some() {
+                "not_checked"
+            } else {
+                "dns_missing"
+            }
+        } else {
+            reasons
+                .and_then(|row| row.get("dns"))
+                .map_or("dns_missing", |reason| {
+                    crate::capability::public_reason(reason)
+                })
+        };
         let reason = if traffic_allowed && !dns_allowed {
             dns_reason
         } else {

@@ -499,8 +499,11 @@ def acceptance(context, client, server, geodata, forti):
         generation = inventory()[combined]['prepared']['generation']
 
         def decision(port):
-            return data('routing', 'diagnose', host, '--port', str(port),
-                        '--capability', 'tcp_ipv4')['last_observed']['decision']
+            report = data('routing', 'diagnose', host, '--port', str(port),
+                          '--capability', 'tcp_ipv4')['last_observed']
+            if report['decision'] == 'group':
+                assert report['dns']['mode'] == 'connection' and report['dns']['reason'] == 'not_checked'
+            return report['decision']
 
         assert decision(18080) == 'unmatched'
         check_office()

@@ -403,15 +403,8 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
             ));
         }
     }
-    if let Some(previous) = working
-        && previous.config.rules.iter().any(|rule| {
-            !crate::scope::staged(&previous.config, &rule.group_id)
-                && crate::scope::staged(&input.config, &rule.group_id)
-        })
-    {
-        return Err(invalid(
-            "an active group cannot be staged; prepare a new group",
-        ));
+    if let Some(previous) = working {
+        validate_staging(&previous.config, &input.config)?;
     }
     crate::scope::validate_routing(&input.config)?;
     crate::domain::validate(input, base)?;
@@ -421,6 +414,43 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
     crate::health::validate_groups(&input.config)?;
     Ok(tags)
 }
+fn validate_staging(before: &Config, after: &Config) -> io::Result<()> {
+    let Some(scope) = &after.scope else {
+        return Ok(());
+    };
+    if scope.staged_group_ids.is_empty() {
+        return Ok(());
+    }
+    if before.scope.as_ref().is_some_and(|s| {
+        s.ingress_tags
+            .iter()
+            .any(|t| !scope.ingress_tags.contains(t))
+    }) {
+        return Err(invalid("keep current ingress tags while staging"));
+    }
+    for old in &before.rules {
+        if crate::scope::staged(before, &old.group_id) {
+            continue;
+        }
+        let same_target = |r: &Rule| r.destination == old.destination && r.port == old.port;
+        if crate::scope::staged(after, &old.group_id)
+            || after.rules.iter().any(|r| {
+                crate::scope::staged(after, &r.group_id) && (old.id == r.id || same_target(r))
+            })
+            || (before.scope.is_some()
+                && !after
+                    .rules
+                    .iter()
+                    .any(|r| r.group_id == old.group_id && same_target(r)))
+        {
+            return Err(invalid(
+                "keep active rules and groups in place while staging",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn promotions(previous: Option<&Working>, input: &Input) -> io::Result<Vec<String>> {
     let Some(w) = previous else {
         return Ok(Vec::new());
@@ -882,7 +912,12 @@ fn render(
         .and_then(|dns| dns.get_mut("servers"))
         .and_then(Value::as_array_mut)
     {
+        let count = servers.len();
         servers.retain(|server| !owned(server));
+        if servers.len() != count {
+            // The panel rebuilds its private DNS exception when managed servers disappear.
+            crate::domain::normalise_panel_dns(template)?;
+        }
     }
     Ok(result)
 }
@@ -3165,6 +3200,14 @@ mod scope_tests {
         fixture["rules"].as_array_mut().unwrap().push(json!({"id":"r9","destination":"full:db.example","group_id":"g2","revision":9,"port":14444}));
         config = serde_json::from_value(fixture.clone()).unwrap();
         crate::scope::validate_routing(&config).unwrap();
+        let mut previous = config.clone();
+        previous.scope.as_mut().unwrap().staged_group_ids.clear();
+        previous.rules[2].group_id = "g1".into();
+        assert!(validate_staging(&previous, &config).is_err());
+        previous.rules[2].id = "r10".into();
+        assert!(validate_staging(&previous, &config).is_err());
+        previous.rules.retain(|rule| rule.id == "r7");
+        validate_staging(&previous, &config).unwrap();
         let tags = vec!["work".to_owned()];
         let mut input = Input {
             config,
