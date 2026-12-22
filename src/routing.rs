@@ -421,6 +421,48 @@ fn validate(input: &Input, base: &Snapshot, working: Option<&Working>) -> io::Re
     crate::health::validate_groups(&input.config)?;
     Ok(tags)
 }
+fn promotions(previous: Option<&Working>, input: &Input) -> io::Result<Vec<String>> {
+    let Some(w) = previous else {
+        return Ok(Vec::new());
+    };
+    let mut expected = w.config.clone();
+    let Some(scope) = &mut expected.scope else {
+        return Ok(Vec::new());
+    };
+    let mut groups = Vec::new();
+    scope.staged_group_ids.retain(|id| {
+        if input.config.groups.iter().any(|g| g.id == *id)
+            && !crate::scope::staged(&input.config, id)
+        {
+            groups.push(id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if groups.is_empty() {
+        return Ok(groups);
+    }
+    expected.revision = input.config.revision;
+    if digest(&expected)? != digest(&input.config)? || input.profiles != w.profiles {
+        return Err(invalid(
+            "apply changes while staged before promoting a group",
+        ));
+    }
+    for group in &groups {
+        if !w
+            .selected
+            .get(group)
+            .and_then(Option::as_ref)
+            .and_then(|id| w.health.get(id))
+            .is_some_and(|h| h.fresh && h.available && h.reason == "verified")
+        {
+            return Err(invalid("promotion requires a verified staged connection"));
+        }
+    }
+    Ok(groups)
+}
+
 fn initial_matrix(config: &Config) -> Matrix {
     config
         .groups
@@ -482,6 +524,9 @@ fn initial_matrix(config: &Config) -> Matrix {
                 result.insert("dns".into(), state.into());
             }
             if g.healthcheck.is_some() {
+                if config.scope.is_some() {
+                    result.insert("dns".into(), "healthcheck_pending".into());
+                }
                 for reason in result.values_mut() {
                     if !matches!(reason.as_str(), "configured_limit" | "protocol_limit") {
                         *reason = "healthcheck_pending".into();
@@ -1318,6 +1363,7 @@ fn execute(
         let base = client.read()?;
         let working: Option<Working> = optional(&root.join("working.json"))?;
         let ingress = validate(&input, &base, working.as_ref())?;
+        promotions(working.as_ref(), &input)?;
         let mut proxy = match working {
             Some(w) => w.proxy,
             None => Proxy {
@@ -1480,6 +1526,22 @@ fn execute(
             "observed panel drift; preview again; no changes applied",
         ));
     }
+    let promoting = promotions(previous.as_ref(), &input)?;
+    if !promoting.is_empty()
+        && let Some(w) = &previous
+    {
+        if w.snapshot != plan.base
+            || plan.native_intents.len() != w.native.len()
+            || plan.native_intents.iter().any(|(id, generation)| {
+                w.native.get(id).is_none_or(|p| &p.generation != generation)
+            })
+        {
+            return Err(invalid(
+                "staged runtime changed; reapply staged configuration",
+            ));
+        }
+        input.native = w.native.clone();
+    }
     let mut journal = Journal {
         plan,
         submitted: Vec::new(),
@@ -1496,7 +1558,7 @@ fn execute(
             .config
             .connections
             .iter()
-            .filter(|c| crate::native::is_native(&c.protocol))
+            .filter(|c| promoting.is_empty() && crate::native::is_native(&c.protocol))
         {
             let generation = journal
                 .plan
@@ -1545,14 +1607,20 @@ fn execute(
             &initial_matrix(&effective_input.config),
         )?;
         private_write(&root.join("journal.json"), &journal)?;
-        let candidate = journal.plan.candidate.clone();
-        submit(root, &client, &mut journal, &candidate)?;
-        wait_routes(
-            &client,
-            &effective_input.config,
-            &initial_matrix(&effective_input.config),
-            &journal.plan.ingress,
-        )?;
+        // Promotion reuses the staged probe routes. Keep current ingress live until checks pass.
+        let candidate = if promoting.is_empty() {
+            let candidate = journal.plan.candidate.clone();
+            submit(root, &client, &mut journal, &candidate)?;
+            wait_routes(
+                &client,
+                &effective_input.config,
+                &initial_matrix(&effective_input.config),
+                &journal.plan.ingress,
+            )?;
+            candidate
+        } else {
+            journal.plan.base.clone()
+        };
         let mut legacy = effective_input.config.clone();
         legacy.rules.retain(|r| {
             !input
@@ -1690,6 +1758,34 @@ fn execute(
             }
         }
         let selected = select(&input.config, &health);
+        if !promoting.is_empty()
+            && let Some(w) = &journal.previous
+        {
+            let latest = crate::native::observe(native, &input.native)?;
+            for group in &promoting {
+                let id = w.selected[group].as_ref().unwrap();
+                if selected.get(group) != w.selected.get(group)
+                    || health.get(id).is_none_or(|h| h.reason != "verified")
+                    || w.native_observations
+                        .get(id)
+                        .zip(native_observations.get(id))
+                        .is_none_or(|(old, now)| {
+                            old.session != now.session
+                                || old.dns != now.dns
+                                || !now.admitted
+                                || latest.get(id).is_none_or(|end| {
+                                    !end.admitted
+                                        || now.session != end.session
+                                        || now.netbird_runtime_changed(end)
+                                })
+                        })
+                {
+                    return Err(invalid(
+                        "staged session or health changed; verify before promotion",
+                    ));
+                }
+            }
+        }
         let effective = effective_config(&effective_input.config, &selected);
         select_matrix(&input.config, &selected, &health, &mut matrix);
         let final_snapshot = render(
@@ -1823,7 +1919,10 @@ fn execute(
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
-            if journal.submitted.is_empty() && !journal.plan.native_intents.is_empty() {
+            if journal.submitted.is_empty()
+                && promoting.is_empty()
+                && !journal.plan.native_intents.is_empty()
+            {
                 recovery_required(root, &mut journal)?;
                 return Err(io::Error::other(format!(
                     "native preparation failed: {error}; inspect routing status and recover the recorded plan"
@@ -3051,6 +3150,16 @@ mod scope_tests {
             "scope":{"ingress_tags":["work"],"group_ids":["g1","g2"]}
         })).unwrap();
         crate::scope::validate_routing(&config).unwrap();
+        assert_eq!(
+            eligibility(&config)["r8"]["dns"]["reason"],
+            "healthcheck_pending"
+        );
+        let mut denied = config.clone();
+        denied.connections[1].allowed_capabilities = vec!["tcp_ipv4".into()];
+        denied.connections[1].dns = Some("udp://10.2.0.1:53".into());
+        assert!(crate::scope::validate_routing(&denied).is_err());
+        config.rules[0].port = std::num::NonZeroU16::new(443);
+        crate::scope::validate_routing(&config).unwrap();
         let mut fixture = json!(config);
         fixture["scope"]["staged_group_ids"] = json!(["g2"]);
         fixture["rules"].as_array_mut().unwrap().push(json!({"id":"r9","destination":"full:db.example","group_id":"g2","revision":9,"port":14444}));
@@ -3062,16 +3171,20 @@ mod scope_tests {
             profiles: BTreeMap::new(),
             native: Default::default(),
         };
-        let matrix = BTreeMap::from([(
+        let mut matrix = BTreeMap::from([(
             "g2".into(),
             BTreeMap::from([("tcp_ipv4".into(), "verified".into())]),
         )]);
         let staged = scoped_domains(&input, &tags, &matrix);
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0]["ruleTag"], "wgates-r7-block");
+        matrix.insert("g1".into(), matrix["g2"].clone());
+        let office = scoped_domains(&input, &tags, &matrix);
+        assert_eq!(office[0]["outboundTag"], "wgates-out-c3");
         fixture["scope"]["staged_group_ids"] = json!([]);
         input.config = serde_json::from_value(fixture).unwrap();
         let active = scoped_domains(&input, &tags, &matrix);
+        assert!(office.iter().all(|route| active.contains(route)));
         let db = active
             .iter()
             .filter(|r| r["domain"] == json!(["full:db.example"]))

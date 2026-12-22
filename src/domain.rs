@@ -32,6 +32,19 @@ pub fn winner<'a>(config: &'a Config, name: &str) -> Option<&'a Rule> {
 pub fn winner_at<'a>(config: &'a Config, name: &str, port: Option<u16>) -> Option<&'a Rule> {
     matching_rule(config, name, port, false)
 }
+pub fn covers_group(config: &Config, name: &str, group: &str) -> bool {
+    if winner(config, name).is_some_and(|r| r.group_id == group) {
+        return true;
+    }
+    rules(config).iter().any(|(domain, r)| {
+        r.group_id == group
+            && domain.matches(name)
+            && r.port.is_some_and(|port| {
+                winner_at(config, name, Some(port.get()))
+                    .is_some_and(|selected| selected.group_id == group)
+            })
+    })
+}
 pub fn active_rule<'a>(config: &'a Config, name: &str, port: Option<u16>) -> Option<&'a Rule> {
     matching_rule(config, name, port, true)
 }
@@ -137,7 +150,7 @@ pub fn validate(input: &Input, base: &Snapshot) -> io::Result<()> {
         }
         if let Some(probe) = &group.probes.dns {
             let name = domain_name(&probe.query_name)?;
-            if winner(&input.config, &name).is_none_or(|r| r.group_id != group.id) {
+            if !covers_group(&input.config, &name, &group.id) {
                 return Err(invalid(
                     "DNS probe name must select its group under the most-specific domain rule",
                 ));
@@ -154,7 +167,7 @@ pub fn validate(input: &Input, base: &Snapshot) -> io::Result<()> {
         .filter_map(Value::as_str)
         {
             if let Ok(name) = domain_name(address)
-                && winner(&input.config, &name).is_some()
+                && domains.iter().any(|(domain, _)| domain.matches(&name))
             {
                 return Err(invalid(
                     "VLESS server name overlaps a protected domain; avoid a DNS bootstrap cycle",
@@ -165,7 +178,7 @@ pub fn validate(input: &Input, base: &Snapshot) -> io::Result<()> {
             let forti = crate::forti::decoded_profile(profile)?;
             if let Some(host) = crate::forti::option(&forti, "host")
                 && let Ok(name) = domain_name(host)
-                && winner(&input.config, &name).is_some()
+                && domains.iter().any(|(domain, _)| domain.matches(&name))
             {
                 return Err(invalid(
                     "Forti server name overlaps a protected domain; avoid a DNS bootstrap cycle",
@@ -175,7 +188,7 @@ pub fn validate(input: &Input, base: &Snapshot) -> io::Result<()> {
         if profile["protocol"] == "netbird" {
             for endpoint in crate::netbird::decoded_profile(profile)?.endpoints()? {
                 if let Ok(name) = domain_name(&endpoint.host)
-                    && winner(&input.config, &name).is_some()
+                    && domains.iter().any(|(domain, _)| domain.matches(&name))
                 {
                     return Err(invalid(
                         "NetBird control endpoint overlaps a protected domain; avoid a DNS bootstrap cycle",
@@ -187,7 +200,7 @@ pub fn validate(input: &Input, base: &Snapshot) -> io::Result<()> {
             let wireguard = crate::wireguard::decoded_profile(profile)?;
             let (host, _) = crate::wireguard::endpoint(&wireguard.endpoint)?;
             if let Ok(name) = domain_name(&host)
-                && winner(&input.config, &name).is_some()
+                && domains.iter().any(|(domain, _)| domain.matches(&name))
             {
                 return Err(invalid(
                     "WireGuard peer name overlaps a protected domain; avoid a DNS bootstrap cycle",
@@ -200,7 +213,7 @@ pub fn validate(input: &Input, base: &Snapshot) -> io::Result<()> {
             for option in options.iter().filter(|o| o[0] == "remote") {
                 if let Some(address) = option[1].as_str()
                     && let Ok(name) = domain_name(address)
-                    && winner(&input.config, &name).is_some()
+                    && domains.iter().any(|(domain, _)| domain.matches(&name))
                 {
                     return Err(invalid(
                         "OpenVPN server name overlaps a protected domain; avoid a DNS bootstrap cycle",

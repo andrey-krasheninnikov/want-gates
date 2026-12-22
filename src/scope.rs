@@ -249,9 +249,10 @@ pub fn validate_routing(config: &Config) -> io::Result<()> {
                 .any(|capability| capability == "tcp_ipv4")
             || crate::domain::winner_at(config, host, url.port_or_known_default())
                 .is_none_or(|rule| rule.group_id != group.id)
-            || group.hosts.keys().any(|name| {
-                crate::domain::winner(config, name).is_none_or(|rule| rule.group_id != group.id)
-            })
+            || group
+                .hosts
+                .keys()
+                .any(|name| !crate::domain::covers_group(config, name, &group.id))
         {
             return Err(invalid(
                 "scoped healthcheck and hosts must select the group and require TCP/IPv4",
@@ -260,6 +261,17 @@ pub fn validate_routing(config: &Config) -> io::Result<()> {
     }
     for connection in &config.connections {
         names(config, connection).unwrap().validate()?;
+        if connection.protocol == "netbird"
+            && let Some(server) = &connection.dns
+            && !crate::capability::permits_connection(
+                connection,
+                &crate::policy::Resolver::parse(server)?.capability(),
+            )
+        {
+            return Err(invalid(
+                "NetBird DNS transport is disabled for this connection",
+            ));
+        }
     }
     Ok(())
 }

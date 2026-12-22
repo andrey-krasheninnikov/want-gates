@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the supported NetBird adapter through wgates, systemd and 3x-ui."""
 import argparse
+import hashlib
 from contextlib import ExitStack
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
@@ -16,6 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, HTTPSHandler, ProxyHandler, build_opener
 
+import forti_smoke
 import netbird_smoke as fixture
 import routing_smoke as stand
 
@@ -95,7 +97,7 @@ def complete_device_login(certificate):
     raise RuntimeError('test IdP sign-in did not finish')
 
 
-def acceptance(context, client, server, geodata):
+def acceptance(context, client, server, geodata, forti):
     ns, control = context['ns'], context['control']
     prefix = context['prefix']
     state = Path('/var/lib') / f'{prefix}-native'
@@ -313,8 +315,9 @@ def acceptance(context, client, server, geodata):
         template = (Path(__file__).resolve().parents[1] / 'packaging/systemd/wgates-native.service').read_text()
         template = template.replace('wgates', prefix).replace(
             '[Service]', f'[Service]\nNetworkNamespacePath=/run/netns/{context["names"]["gateway"]}')
+        extra = f' --openfortivpn-bin {forti}' if forti else ''
         text = '\n'.join(
-            f'{line} --xray-bin {context["xray"]} --netbird-bin {client}'
+            f'{line} --xray-bin {context["xray"]} --netbird-bin {client}{extra}'
             if line.startswith(('ExecStart=', 'ExecStopPost=')) else line
             for line in template.splitlines()
         ) + '\n'
@@ -327,6 +330,7 @@ def acceptance(context, client, server, geodata):
         apply()
         direct_path()
 
+        control_unit = f'{prefix}.service'
         for company in companies:
             label = company.name
             company.group = data('group', 'create', '--name', f'Company {label}')['id']
@@ -397,8 +401,6 @@ def acceptance(context, client, server, geodata):
                 traffic(b, 'exit', allowed=False)
         print('Both exit nodes passed and failed over within their own groups', flush=True)
 
-        control_unit = f'{prefix}.service'
-
         def control_pid():
             return int(stand.checked('systemctl', 'show', '--property=MainPID',
                                      '--value', control_unit).stdout)
@@ -457,8 +459,41 @@ def acceptance(context, client, server, geodata):
         rows = context['api']('inbounds/list')
         ingress, = [row['tag'] for row in rows if row['enable'] and row['protocol'] == 'vless']
         scope = dict(ingress_tags=[ingress], group_ids=[a.group])
+        if forti:
+            tls, _ = forti_smoke.start_peer(context)
+            pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert((tls / 'forti.crt').read_text())).hexdigest()
+            office = data('group', 'create', '--name', 'Office')['id']
+            connection = data('connection', 'import', '--group', office, '--name', 'Office Forti',
+                              '--protocol', 'forti', '--file', '-', payload=dict(
+                                  protocol='forti', options=[['host', '10.213.0.2'], ['port', '10443'],
+                                                             ['trusted-cert', pin]],
+                                  inline={'ca-file': (tls / 'ca.crt').read_text()}))['id']
+            data('rule', 'create', '--group', office, '--destination', 'full:v4.corp.test', '--port', '18080')
+            # The NetBird router owns 10.220.0.0/24 in this namespace.
+            data('group', 'update', office, '--hosts-file', '-', payload='10.221.0.10 v4.corp.test\n')
+            data('group', 'update', office, '--primary', connection, '--healthcheck-file', '-', payload=dict(
+                target='http://v4.corp.test:18080/health', interval_seconds=2, timeout_seconds=2,
+                required_capabilities=['tcp_ipv4'], failure_threshold=2, recovery_threshold=2))
+            original = dict(ingress_tags=[ingress], group_ids=[office])
+            data('routing', 'scope', '--file', '-', payload=original)
+            apply()
+            challenge = data('connection', 'login', connection)
+            data('connection', 'login', connection, '--file', '-', '--remember', payload=dict(
+                challenge_id=challenge['challenge_id'], username='forti-user', password='forti-password-marker'))
+            scope['group_ids'].insert(0, office)
+
+        def check_office():
+            if forti:
+                result = fixture.wait_for('Forti traffic', lambda: tcp('v4.corp.test', secrets.token_hex(12)),
+                                          lambda result: result.returncode == 0, seconds=45)
+                assert json.loads(result.stdout)['peer'] == '10.211.0.1'
+
+        check_office()
         data('routing', 'scope', '--file', '-', payload=dict(scope, staged_group_ids=[a.group]))
         apply()
+        data('routing', 'scope', '--file', '-', payload=scope)
+        control('routing', 'preview', success=False)
+        data('routing', 'scope', '--file', '-', payload=dict(scope, staged_group_ids=[a.group]))
         enrollment(a, combined)
         selected(a, combined)
         generation = inventory()[combined]['prepared']['generation']
@@ -468,6 +503,14 @@ def acceptance(context, client, server, geodata):
                         '--capability', 'tcp_ipv4')['last_observed']['decision']
 
         assert decision(18080) == 'unmatched'
+        check_office()
+        data('routing', 'scope', '--file', '-', payload=scope)
+        data('connection', 'update', combined, '--dns', f'udp://{fixture.PRIVATE[0]}:15354')
+        control('routing', 'preview', success=False)
+        data('connection', 'update', combined, '--dns', f'udp://{fixture.PRIVATE[0]}:15353')
+        data('routing', 'scope', '--file', '-', payload=dict(scope, staged_group_ids=[a.group]))
+        apply()
+        selected(a, combined)
         data('routing', 'scope', '--file', '-', payload=scope)
         apply()
         selected(a, combined)
@@ -476,11 +519,27 @@ def acceptance(context, client, server, geodata):
         for target in (private, host):
             marker = secrets.token_hex(12)
             packet(tcp(target, marker), marker, a)
+        check_office()
+        stand.checked('systemctl', 'restart', control_unit)
+        context['wait_for_control']()
+        selected(a, combined)
+        assert inventory()[combined]['prepared']['generation'] == generation
+        marker = secrets.token_hex(12)
+        packet(tcp(host, marker), marker, a)
+        check_office()
         data('connection', 'logout', combined)
         selected(a, None)
         marker = secrets.token_hex(12)
         packet(tcp(host, marker), marker)
         assert decision(18080) == 'blocked' and decision(443) == 'unmatched'
+        check_office()
+        if forti:
+            data('routing', 'scope', '--file', '-', payload=original)
+            apply()
+            check_office()
+            assert decision(18080) == 'unmatched'
+            assert combined not in inventory()
+            print('Concurrent Forti traffic and rollback to the original scope passed', flush=True)
         direct_path()
         assert management() == default_route
         print('Staged enrollment, combined routes, port scope and isolation passed', flush=True)
@@ -490,12 +549,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('wgates', 'panel_root', 'netbird', 'netbird_server', 'geodata'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--forti', type=Path, help='Also verify a concurrent openfortivpn client')
     args = parser.parse_args()
     os.umask(0o077)
     stand.main(args.wgates, args.panel_root,
                native_acceptance=lambda context: acceptance(
                    context, args.netbird.resolve(strict=True), args.netbird_server.resolve(strict=True),
-                   list(fixture.geodata_files(args.geodata))),
+                   list(fixture.geodata_files(args.geodata)), args.forti),
                extra_udp_targets=[(port, fixture.host(*target)) for target, port in fixture.UDP_TARGETS.items()]
                + fixture.DIRECT_UDP, extra_udp_witnesses=fixture.EXIT)
 

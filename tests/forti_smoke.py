@@ -13,6 +13,27 @@ from pathlib import Path
 import routing_smoke as stand
 
 
+def start_peer(context):
+    repo = Path(__file__).resolve().parent.parent
+    tls = context['work']/'tls'
+    stand.checked('openssl', 'req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=Forti stand', '-keyout', str(tls/'forti.key'), '-out', str(tls/'forti.csr'))
+    (tls/'forti.ext').write_text('subjectAltName=IP:10.213.0.2,IP:10.214.0.2,DNS:forti-a.example.test\nextendedKeyUsage=serverAuth\n')
+    stand.checked('openssl', 'x509', '-req', '-in', str(tls/'forti.csr'), '-CA', str(tls/'ca.crt'), '-CAkey', str(tls/'ca.key'), '-CAcreateserial', '-days', '1', '-extfile', str(tls/'forti.ext'), '-out', str(tls/'forti.crt'))
+    mode = context['work']/'forti-mode.json'
+    def set_mode(value):
+        temporary=mode.with_suffix('.next')
+        temporary.write_text(json.dumps(value));temporary.replace(mode)
+    set_mode(dict(mode='password'))
+    server = context['spawn']('a', ['python3', repo/'tests/forti_server.py', tls, '10.213.0.2', mode], 'forti-peer')
+    context['ns']('a', 'nft', '-f', '-', input='table inet forti_stand { chain nat { type nat hook postrouting priority srcnat; ip saddr 10.231.0.0/24 oifname "w4211a" masquerade; }; }\n')
+    context['ns']('resource', 'nft', '-f', '-', input='table inet forti_dns { chain dns { type nat hook prerouting priority dstnat; ip daddr 10.220.0.10 udp dport 53 dnat ip to 10.220.0.10:15353; ip daddr 10.220.0.10 tcp dport 53 dnat ip to 10.220.0.10:15353; }; }\n')
+    deadline = time.monotonic()+5
+    while not context['ns']('a','ss','-H','-lnt','sport = :10443').stdout.strip():
+        assert server.poll() is None and time.monotonic()<deadline
+        time.sleep(.05)
+    return tls, set_mode
+
+
 def acceptance(context, legacy=False, scoped=False):
     control, prefix = context['control'], context['prefix']
     runtime, state = Path('/run') / f'{prefix}-native', Path('/var/lib') / f'{prefix}-native'
@@ -70,22 +91,7 @@ with open(sys.argv[1], 'w', buffering=1) as events:
         template = template.replace('[Service]', '[Service]\nNetworkNamespacePath=/run/netns/'+context['names']['gateway']+'\nBindReadOnlyPaths='+str(bootstrap)+':/etc/hosts '+str(resolver)+':/etc/resolv.conf')
         template = '\n'.join(line+f' --xray-bin {context["xray"]} --openfortivpn-bin {forti_binary}' if line.startswith(('ExecStart=', 'ExecStopPost=')) else line for line in template.splitlines())+'\n'
         unit.write_text(template)
-        tls = context['work']/'tls'
-        stand.checked('openssl', 'req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=Forti stand', '-keyout', str(tls/'forti.key'), '-out', str(tls/'forti.csr'))
-        (tls/'forti.ext').write_text('subjectAltName=IP:10.213.0.2,IP:10.214.0.2,DNS:forti-a.example.test\nextendedKeyUsage=serverAuth\n')
-        stand.checked('openssl', 'x509', '-req', '-in', str(tls/'forti.csr'), '-CA', str(tls/'ca.crt'), '-CAkey', str(tls/'ca.key'), '-CAcreateserial', '-days', '1', '-extfile', str(tls/'forti.ext'), '-out', str(tls/'forti.crt'))
-        mode = context['work']/'forti-mode.json'
-        def set_mode(value):
-            temporary=mode.with_suffix('.next')
-            temporary.write_text(json.dumps(value));temporary.replace(mode)
-        set_mode(dict(mode='password'))
-        server = context['spawn']('a', ['python3', repo/'tests/forti_server.py', tls, '10.213.0.2', mode], 'forti-peer')
-        context['ns']('a', 'nft', '-f', '-', input='table inet forti_stand { chain nat { type nat hook postrouting priority srcnat; ip saddr 10.231.0.0/24 oifname "w4211a" masquerade; }; }\n')
-        context['ns']('resource', 'nft', '-f', '-', input='table inet forti_dns { chain dns { type nat hook prerouting priority dstnat; ip daddr 10.220.0.10 udp dport 53 dnat ip to 10.220.0.10:15353; ip daddr 10.220.0.10 tcp dport 53 dnat ip to 10.220.0.10:15353; }; }\n')
-        deadline = time.monotonic()+5
-        while not context['ns']('a','ss','-H','-lnt','sport = :10443').stdout.strip():
-            assert server.poll() is None and time.monotonic()<deadline
-            time.sleep(.05)
+        tls, set_mode = start_peer(context)
         stand.checked('systemctl', 'daemon-reload')
         start_attempted = True
         stand.checked('systemctl', 'start', unit.name)

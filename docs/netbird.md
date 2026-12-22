@@ -94,9 +94,11 @@ save this scope in a private file.
    policy still handles those names. Panel updates can interrupt sessions.
 2. Authenticate the new peer. Check the selected connection and resource
    health. Verify private and exit paths through the diagnostic listener.
-3. Remove `g2` from `staged_group_ids` only. Preview and apply again. An
-   unchanged profile and DNS mapping reuse the enrolled generation. Check
-   the actual ingress before retiring old panel rules.
+3. Remove `g2` from `staged_group_ids` only. Preview and apply again.
+   Apply reuses the enrolled generation and checks the session and resource
+   through the existing diagnostic routes before changing ingress. Apply any
+   profile, DNS or rule changes separately while the group is staged.
+   Check the actual ingress before retiring old panel rules.
 4. To roll back, restore the previous panel rules first, then the original
    scope through preview and apply. Keep a private offline backup of the
    original state for binary downgrades. Staging an active group is rejected.
@@ -159,6 +161,9 @@ cargo build --locked --release
 sudo python3 -B tests/netbird_adapter_smoke.py target/release/wgates \
     /path/to/x-ui /path/to/netbird /path/to/netbird-server /path/to/geodata
 ```
+
+Add `--forti /path/to/openfortivpn` with the [Forti stand](forti.md)
+prerequisites to test concurrent traffic, restart and rollback to Forti alone.
 
 To disable routing through this adapter, log out its connections and apply a
 reviewed plan that restores the intended eligible connections or blocks the

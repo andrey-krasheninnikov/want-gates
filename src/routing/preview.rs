@@ -161,6 +161,19 @@ pub(super) fn summary(plan: &Plan, working: Option<&Working>) -> Value {
             }
         },
     ));
+    for group in &after.groups {
+        if before.is_some_and(|config| crate::scope::staged(config, &group.id))
+            && !crate::scope::staged(after, &group.id)
+        {
+            changeset.push(Change {
+                kind: "group",
+                id: &group.id,
+                before: Some(vec!["Diagnostic checks only".to_owned()]),
+                after: Some(vec!["Active ingress".to_owned()]),
+                notes: vec!["Route verified traffic through this group"],
+            });
+        }
+    }
     json!({
         "plan_id": plan.id,
         "desired_revision": after.revision,
